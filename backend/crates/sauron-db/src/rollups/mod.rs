@@ -690,25 +690,124 @@ pub struct DeviceDayRow {
     pub sessions: i64,
 }
 
-/// REPLACE recomputed device-day session buckets: delete every dirty
-/// (app, day), insert fresh. Same contract as [`replace_session_days`].
+/// How many dirty (app, day)s [`replace_device_session_days`] diffs at once.
+/// A busy app-day holds tens of thousands of device rows, so a handful of
+/// days bounds both the stored-row read and the in-memory map.
+const DEVICE_DAYS_PER_DIFF: usize = 8;
+
+#[derive(QueryableByName)]
+struct StoredDeviceDay {
+    #[diesel(sql_type = SqlUuid)]
+    app_id: Uuid,
+    #[diesel(sql_type = Date)]
+    day: NaiveDate,
+    #[diesel(sql_type = Text)]
+    device_key: String,
+    #[diesel(sql_type = Nullable<SqlUuid>)]
+    environment_id: Option<Uuid>,
+    #[diesel(sql_type = BigInt)]
+    sessions: i64,
+}
+
+type DeviceDayKey = (Uuid, NaiveDate, String, Option<Uuid>);
+
+/// REPLACE recomputed device-day session buckets for every dirty (app, day),
+/// writing only the difference: rows whose count changed or that are new are
+/// upserted, rows the recompute no longer produces are deleted, and unchanged
+/// rows are left alone. Same contract as [`replace_session_days`] (the caller
+/// supplies the full recomputed set for those days), same end state as
+/// delete-then-insert.
+///
+/// Why not delete-then-insert like its siblings: late events and long sessions
+/// dirty every day of the recompute window on every cycle, so the old shape
+/// deleted and re-inserted the whole window (~546k rows a minute on
+/// events.oodi.iq, 2026-11; n_tup_ins and n_tup_del both ~27 billion), while
+/// only a few rows actually change. A diff reads the stored rows, which is
+/// cheap next to writing them and every index entry again.
+///
+/// Rows outside `dirty` (the caller never sends any today) are upserted
+/// without deletes, as the old INSERT did.
 pub async fn replace_device_session_days(
     conn: &mut AsyncPgConnection,
     dirty: &[(Uuid, NaiveDate)],
     rows: &[DeviceDayRow],
 ) -> diesel::QueryResult<()> {
-    for chunk in dirty.chunks(CHUNK * 4) {
-        diesel::sql_query(
-            "DELETE FROM device_sessions_daily s \
-             USING unnest($1::uuid[], $2::date[]) AS d(app_id, day) \
-             WHERE s.app_id = d.app_id AND s.day = d.day",
+    let mut by_day: std::collections::HashMap<(Uuid, NaiveDate), Vec<&DeviceDayRow>> =
+        std::collections::HashMap::new();
+    for r in rows {
+        by_day.entry((r.app, r.day)).or_default().push(r);
+    }
+    for chunk in dirty.chunks(DEVICE_DAYS_PER_DIFF) {
+        let stored: Vec<StoredDeviceDay> = diesel::sql_query(
+            "SELECT s.app_id, s.day, s.device_key, s.environment_id, s.sessions \
+             FROM device_sessions_daily s \
+             JOIN unnest($1::uuid[], $2::date[]) AS d(app_id, day) \
+               ON s.app_id = d.app_id AND s.day = d.day",
         )
         .bind::<Array<SqlUuid>, _>(chunk.iter().map(|(a, _)| *a).collect::<Vec<_>>())
         .bind::<Array<Date>, _>(chunk.iter().map(|(_, d)| *d).collect::<Vec<_>>())
+        .get_results(conn)
+        .await?;
+        let mut stored: std::collections::HashMap<DeviceDayKey, i64> = stored
+            .into_iter()
+            .map(|r| {
+                (
+                    (r.app_id, r.day, r.device_key, r.environment_id),
+                    r.sessions,
+                )
+            })
+            .collect();
+        let mut changed: Vec<&DeviceDayRow> = Vec::new();
+        for key in chunk {
+            let Some(day_rows) = by_day.remove(key) else {
+                continue;
+            };
+            for r in day_rows {
+                let k = (r.app, r.day, r.device_key.clone(), r.env);
+                if stored.remove(&k) != Some(r.sessions) {
+                    changed.push(r);
+                }
+            }
+        }
+        // What is left in `stored` the recompute no longer produces.
+        let gone: Vec<DeviceDayKey> = stored.into_keys().collect();
+        delete_device_session_days(conn, &gone).await?;
+        upsert_device_session_days(conn, &changed).await?;
+    }
+    // Rows for (app, day)s the caller did not mark dirty: upsert only.
+    let rest: Vec<&DeviceDayRow> = by_day.into_values().flatten().collect();
+    upsert_device_session_days(conn, &rest).await
+}
+
+async fn delete_device_session_days(
+    conn: &mut AsyncPgConnection,
+    keys: &[DeviceDayKey],
+) -> diesel::QueryResult<()> {
+    for chunk in keys.chunks(CHUNK * 4) {
+        // Matches device_sessions_daily_key, so each row is one index probe.
+        diesel::sql_query(
+            "DELETE FROM device_sessions_daily s \
+             USING unnest($1::uuid[], $2::date[], $3::text[], $4::uuid[]) \
+                   AS k(app_id, day, device_key, env_key) \
+             WHERE s.app_id = k.app_id AND s.day = k.day AND s.device_key = k.device_key \
+               AND COALESCE(s.environment_id, '00000000-0000-0000-0000-000000000000'::uuid) = k.env_key",
+        )
+        .bind::<Array<SqlUuid>, _>(chunk.iter().map(|k| k.0).collect::<Vec<_>>())
+        .bind::<Array<Date>, _>(chunk.iter().map(|k| k.1).collect::<Vec<_>>())
+        .bind::<Array<Text>, _>(chunk.iter().map(|k| k.2.clone()).collect::<Vec<_>>())
+        .bind::<Array<SqlUuid>, _>(chunk.iter().map(|k| env_key(&k.3)).collect::<Vec<_>>())
         .execute(conn)
         .await?;
     }
+    Ok(())
+}
+
+async fn upsert_device_session_days(
+    conn: &mut AsyncPgConnection,
+    rows: &[&DeviceDayRow],
+) -> diesel::QueryResult<()> {
     for chunk in rows.chunks(CHUNK * 4) {
+        // The WHERE keeps an unchanged row unwritten even if one is passed.
         diesel::sql_query(
             "INSERT INTO device_sessions_daily \
                  (app_id, device_key, environment_id, day, sessions, updated_at) \
@@ -716,7 +815,8 @@ pub async fn replace_device_session_days(
              FROM unnest($1::uuid[], $2::text[], $3::uuid[], $4::date[], $5::bigint[]) \
                   AS t(app_id, device_key, env, day, sessions) \
              ON CONFLICT (app_id, day, device_key, COALESCE(environment_id, '00000000-0000-0000-0000-000000000000'::uuid)) \
-             DO UPDATE SET sessions = EXCLUDED.sessions, updated_at = now()",
+             DO UPDATE SET sessions = EXCLUDED.sessions, updated_at = now() \
+             WHERE device_sessions_daily.sessions IS DISTINCT FROM EXCLUDED.sessions",
         )
         .bind::<Array<SqlUuid>, _>(chunk.iter().map(|r| r.app).collect::<Vec<_>>())
         .bind::<Array<Text>, _>(chunk.iter().map(|r| r.device_key.clone()).collect::<Vec<_>>())
