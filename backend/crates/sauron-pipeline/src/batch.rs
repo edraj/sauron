@@ -1628,6 +1628,47 @@ mod equivalence_tests {
         last_event_at: DateTime<Utc>,
     }
 
+    /// Takes `last_seen` out of each rollup row (replacing it with the epoch)
+    /// so the rest of the row can be compared across the two write paths
+    /// exactly, and returns the taken values for
+    /// [`assert_last_seen_within_resolution`].
+    ///
+    /// Ingest moves a rollup's `last_seen` only when the incoming value is
+    /// more than [`sauron_db::batch::LAST_SEEN_RESOLUTION`] past the stored
+    /// one, and the two paths feed it differently: the per-item path compares
+    /// one signal at a time, so here it keeps the FIRST signal it wrote (`t0`;
+    /// every later one in `signals()` is within 200 s of it), while the batch
+    /// path folds to the LATEST signal and inserts that. Both are inside the
+    /// bound, neither is wrong, and they are not equal. `first_seen` and the
+    /// counters are not throttled and stay in the exact comparison.
+    fn without_last_seen<T>(
+        mut rows: Vec<T>,
+        field: impl Fn(&mut T) -> &mut DateTime<Utc>,
+    ) -> (Vec<T>, Vec<DateTime<Utc>>) {
+        let seen = rows
+            .iter_mut()
+            .map(|r| std::mem::replace(field(r), DateTime::<Utc>::UNIX_EPOCH))
+            .collect();
+        (rows, seen)
+    }
+
+    /// Row-by-row, the two paths' `last_seen` differ by at most the
+    /// resolution. See [`without_last_seen`].
+    fn assert_last_seen_within_resolution(
+        label: &str,
+        seq: &[DateTime<Utc>],
+        bat: &[DateTime<Utc>],
+    ) {
+        assert_eq!(seq.len(), bat.len(), "{label}: row counts diverge");
+        for (s, b) in seq.iter().zip(bat) {
+            assert!(
+                (*b - *s).abs() <= sauron_db::batch::LAST_SEEN_RESOLUTION,
+                "{label}: last_seen {s} (per-item) and {b} (batched) are further apart \
+                 than LAST_SEEN_RESOLUTION"
+            );
+        }
+    }
+
     #[derive(diesel::QueryableByName, Debug, PartialEq)]
     struct DeviceAgg {
         #[diesel(sql_type = BigInt)]
@@ -1777,15 +1818,28 @@ mod equivalence_tests {
             "last_event_at must be the LATEST signal"
         );
 
+        // `last_seen` on these three rollups is throttled, so it is compared
+        // against the bound and every other column exactly — see
+        // `without_last_seen`.
         let seq_devices = device_aggs(&mut conn, a.app_id).await;
         let bat_devices = device_aggs(&mut conn, b.app_id).await;
+        let (seq_devices, seq_seen) = without_last_seen(seq_devices, |d| &mut d.last_seen);
+        let (bat_devices, bat_seen) = without_last_seen(bat_devices, |d| &mut d.last_seen);
         assert_eq!(seq_devices, bat_devices, "device roll-ups diverge");
+        assert_last_seen_within_resolution("device", &seq_seen, &bat_seen);
 
         let seq_persons = person_env_aggs(&mut conn, a.app_id).await;
         let bat_persons = person_env_aggs(&mut conn, b.app_id).await;
+        let (seq_persons, seq_person_seen) = without_last_seen(seq_persons, |p| &mut p.last_seen);
+        let (bat_persons, bat_person_seen) = without_last_seen(bat_persons, |p| &mut p.last_seen);
         assert_eq!(
             seq_persons, bat_persons,
             "person/environment roll-ups diverge"
+        );
+        assert_last_seen_within_resolution(
+            "person/environment",
+            &seq_person_seen,
+            &bat_person_seen,
         );
 
         // The release twin (migration 82) must land the same rows from both
@@ -1797,10 +1851,13 @@ mod equivalence_tests {
             seq_releases.iter().all(|r| r.release == "1.0.0"),
             "person_releases keyed by the wrong release"
         );
+        let (seq_releases, seq_seen) = without_last_seen(seq_releases, |r| &mut r.last_seen);
+        let (bat_releases, bat_seen) = without_last_seen(bat_releases, |r| &mut r.last_seen);
         assert_eq!(
             seq_releases, bat_releases,
             "person/release roll-ups diverge"
         );
+        assert_last_seen_within_resolution("person/release", &seq_seen, &bat_seen);
 
         let seq_devices_env = device_env_aggs(&mut conn, a.app_id).await;
         let bat_devices_env = device_env_aggs(&mut conn, b.app_id).await;
@@ -1845,12 +1902,14 @@ mod equivalence_tests {
              alone carries several signals and must still count once, which is \
              what a naive +1-per-bump gets wrong"
         );
+        // `last_seen` was taken out of `p` above (`without_last_seen`).
+        let p_last_seen = seq_person_seen[0];
         assert!(
-            p.first_seen < p.last_seen,
+            p.first_seen < p_last_seen,
             "the seen window must span the fixture's out-of-order signals, \
              got first={} last={}",
             p.first_seen,
-            p.last_seen
+            p_last_seen
         );
 
         let seq_workflows = workflow_aggs(&mut conn, a.app_id).await;

@@ -6734,19 +6734,24 @@ pub async fn insert_analytics_event(
         .await
 }
 
+/// The `identify()` write: merge `traits` into the person's properties.
+/// `properties` is written every time; `last_seen` only once it is
+/// [`crate::batch::LAST_SEEN_RESOLUTION`] stale, so a repeat identify changes
+/// no indexed column and can be a HOT update.
 pub async fn upsert_event_user(
     conn: &mut AsyncPgConnection,
     app_id: Uuid,
     distinct_id: &str,
     traits: &Value,
 ) -> QueryResult<usize> {
-    diesel::sql_query(
+    diesel::sql_query(format!(
         "INSERT INTO event_users (app_id, distinct_id, properties) \
          VALUES ($1, $2, $3) \
          ON CONFLICT (app_id, distinct_id) \
          DO UPDATE SET properties = event_users.properties || EXCLUDED.properties, \
-                       last_seen = now(), updated_at = now()",
-    )
+                       last_seen = {last_seen}, updated_at = now()",
+        last_seen = crate::batch::throttled_last_seen("event_users", "now()"),
+    ))
     .bind::<SqlUuid, _>(app_id)
     .bind::<Text, _>(distinct_id)
     .bind::<diesel::sql_types::Jsonb, _>(traits.clone())
@@ -6754,15 +6759,20 @@ pub async fn upsert_event_user(
     .await
 }
 
+/// Single-row twin of [`crate::batch::touch_event_users`]: create the person,
+/// or move `last_seen` to `now()` once the stored value is
+/// [`crate::batch::LAST_SEEN_RESOLUTION`] stale. A fresh row is left alone.
 pub async fn touch_event_user(
     conn: &mut AsyncPgConnection,
     app_id: Uuid,
     distinct_id: &str,
 ) -> QueryResult<usize> {
-    diesel::sql_query(
+    diesel::sql_query(format!(
         "INSERT INTO event_users (app_id, distinct_id) VALUES ($1, $2) \
-         ON CONFLICT (app_id, distinct_id) DO UPDATE SET last_seen = now(), updated_at = now()",
-    )
+         ON CONFLICT (app_id, distinct_id) DO UPDATE SET last_seen = now(), updated_at = now() \
+         WHERE {stale}",
+        stale = crate::batch::last_seen_is_stale("event_users", "now()"),
+    ))
     .bind::<SqlUuid, _>(app_id)
     .bind::<Text, _>(distinct_id)
     .execute(conn)
@@ -7402,7 +7412,7 @@ pub async fn bump_person_env(
     if distinct_id.is_empty() {
         return Ok(0);
     }
-    diesel::sql_query(
+    diesel::sql_query(format!(
         "INSERT INTO event_user_environments \
            (app_id, distinct_id, environment_id, first_seen, last_seen, \
             events_count, errors_count, sessions_count) \
@@ -7411,12 +7421,14 @@ pub async fn bump_person_env(
                       COALESCE(environment_id, '00000000-0000-0000-0000-000000000000'::uuid)) \
          DO UPDATE SET \
             first_seen = LEAST(event_user_environments.first_seen, EXCLUDED.first_seen), \
-            last_seen = GREATEST(event_user_environments.last_seen, EXCLUDED.last_seen), \
+            last_seen = {last_seen}, \
             events_count = event_user_environments.events_count + EXCLUDED.events_count, \
             errors_count = event_user_environments.errors_count + EXCLUDED.errors_count, \
             sessions_count = event_user_environments.sessions_count + EXCLUDED.sessions_count, \
             updated_at = now()",
-    )
+        last_seen =
+            crate::batch::throttled_last_seen("event_user_environments", "EXCLUDED.last_seen"),
+    ))
     .bind::<SqlUuid, _>(app_id)
     .bind::<Text, _>(distinct_id.to_string())
     .bind::<Nullable<SqlUuid>, _>(environment_id)
@@ -7447,7 +7459,7 @@ pub async fn bump_person_release(
     if distinct_id.is_empty() {
         return Ok(0);
     }
-    diesel::sql_query(
+    diesel::sql_query(format!(
         "INSERT INTO person_releases \
            (app_id, environment_id, release, distinct_id, first_seen, last_seen, \
             events_count, errors_count, sessions_count) \
@@ -7456,12 +7468,13 @@ pub async fn bump_person_release(
                       COALESCE(environment_id, '00000000-0000-0000-0000-000000000000'::uuid)) \
          DO UPDATE SET \
             first_seen = LEAST(person_releases.first_seen, EXCLUDED.first_seen), \
-            last_seen = GREATEST(person_releases.last_seen, EXCLUDED.last_seen), \
+            last_seen = {last_seen}, \
             events_count = person_releases.events_count + EXCLUDED.events_count, \
             errors_count = person_releases.errors_count + EXCLUDED.errors_count, \
             sessions_count = person_releases.sessions_count + EXCLUDED.sessions_count, \
             updated_at = now()",
-    )
+        last_seen = crate::batch::throttled_last_seen("person_releases", "EXCLUDED.last_seen"),
+    ))
     .bind::<SqlUuid, _>(app_id)
     .bind::<Nullable<SqlUuid>, _>(environment_id)
     .bind::<Text, _>(crate::batch::release_key(release))
@@ -7497,7 +7510,7 @@ pub async fn bump_device_env(
     if device_key.is_empty() {
         return Ok(0);
     }
-    diesel::sql_query(
+    diesel::sql_query(format!(
         "INSERT INTO device_environments \
            (app_id, device_key, environment_id, first_seen, last_seen, \
             events_count, errors_count, sessions_count) \
@@ -7506,12 +7519,13 @@ pub async fn bump_device_env(
                       COALESCE(environment_id, '00000000-0000-0000-0000-000000000000'::uuid)) \
          DO UPDATE SET \
             first_seen = LEAST(device_environments.first_seen, EXCLUDED.first_seen), \
-            last_seen = GREATEST(device_environments.last_seen, EXCLUDED.last_seen), \
+            last_seen = {last_seen}, \
             events_count = device_environments.events_count + EXCLUDED.events_count, \
             errors_count = device_environments.errors_count + EXCLUDED.errors_count, \
             sessions_count = device_environments.sessions_count + EXCLUDED.sessions_count, \
             updated_at = now()",
-    )
+        last_seen = crate::batch::throttled_last_seen("device_environments", "EXCLUDED.last_seen"),
+    ))
     .bind::<SqlUuid, _>(app_id)
     .bind::<Text, _>(device_key.to_string())
     .bind::<Nullable<SqlUuid>, _>(environment_id)
@@ -7541,13 +7555,13 @@ pub async fn bump_device(
     events_delta: i64,
     errors_delta: i64,
 ) -> QueryResult<usize> {
-    diesel::sql_query(
+    diesel::sql_query(format!(
         "INSERT INTO devices \
            (app_id, device_key, family, model, os_name, os_version, arch, browser, \
             last_distinct_id, first_seen, last_seen, events_count, errors_count) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12) \
          ON CONFLICT (app_id, device_key) DO UPDATE SET \
-            last_seen = GREATEST(devices.last_seen, EXCLUDED.last_seen), \
+            last_seen = {last_seen}, \
             first_seen = LEAST(devices.first_seen, EXCLUDED.first_seen), \
             events_count = devices.events_count + EXCLUDED.events_count, \
             errors_count = devices.errors_count + EXCLUDED.errors_count, \
@@ -7559,7 +7573,8 @@ pub async fn bump_device(
             arch = COALESCE(EXCLUDED.arch, devices.arch), \
             browser = COALESCE(EXCLUDED.browser, devices.browser), \
             updated_at = now()",
-    )
+        last_seen = crate::batch::throttled_last_seen("devices", "EXCLUDED.last_seen"),
+    ))
     .bind::<SqlUuid, _>(app_id)
     .bind::<Text, _>(device_key)
     .bind::<Nullable<Text>, _>(family)
@@ -8640,6 +8655,10 @@ pub struct DeviceRow {
     pub last_distinct_id: Option<String>,
     #[diesel(sql_type = Timestamptz)]
     pub first_seen: DateTime<Utc>,
+    /// The device's latest signal, to within five minutes: the stored value
+    /// is rewritten at most once every five minutes, so it can trail the
+    /// newest signal by up to that much, never lead it
+    /// (`sauron_db::batch::LAST_SEEN_RESOLUTION`).
     #[diesel(sql_type = Timestamptz)]
     pub last_seen: DateTime<Utc>,
     #[diesel(sql_type = BigInt)]
@@ -8755,8 +8774,10 @@ fn device_last_distinct_id_join(env: EnvFilter, bind_index: usize) -> String {
 /// reshaped, but a new function has no such constraint.
 /// `device_last_distinct_id_join` for the rollup shape, where the outer row
 /// carries the device's environment-scoped `last_seen` (from
-/// `device_environments`). The newest signal in the environment occurred AT
-/// that instant, so each leg is bounded to the day around it and the
+/// `device_environments`). The newest signal in the environment occurred at
+/// that instant or, since ingest throttles the column, at most
+/// [`crate::batch::LAST_SEEN_RESOLUTION`] after it — well inside the bound —
+/// so each leg is bounded to the day around it and the
 /// executor prunes to one or two partitions per leg instead of opening every
 /// one — measured: 344 partition scans per device → ~6 (sessions are
 /// partitioned by `started_at`, so that leg keeps a 7-day tail: no session
@@ -9187,6 +9208,9 @@ pub struct DeviceGroupRow {
     pub sessions_count: i64,
     #[diesel(sql_type = Timestamptz)]
     pub first_seen: DateTime<Utc>,
+    /// The group's latest signal, to within five minutes: it is the latest
+    /// of its devices' `last_seen`, each of which can trail that device's
+    /// newest signal by up to five minutes.
     #[diesel(sql_type = Timestamptz)]
     pub last_seen: DateTime<Utc>,
 }
@@ -9791,6 +9815,10 @@ pub struct PersonRow {
     pub properties: Value,
     #[diesel(sql_type = Timestamptz)]
     pub first_seen: DateTime<Utc>,
+    /// The person's latest signal, to within five minutes: the stored value
+    /// is rewritten at most once every five minutes, so it can trail the
+    /// newest signal by up to that much, never lead it
+    /// (`sauron_db::batch::LAST_SEEN_RESOLUTION`).
     #[diesel(sql_type = Timestamptz)]
     pub last_seen: DateTime<Utc>,
     #[diesel(sql_type = BigInt)]

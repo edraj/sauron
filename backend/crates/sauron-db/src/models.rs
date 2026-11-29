@@ -595,6 +595,8 @@ pub struct EventUser {
     pub distinct_id: String,
     pub properties: Value,
     pub first_seen: DateTime<Utc>,
+    /// When ingest last saw the person, to within five minutes: it rewrites
+    /// this at most once per `sauron_db::batch::LAST_SEEN_RESOLUTION`.
     pub last_seen: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,

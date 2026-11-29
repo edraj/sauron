@@ -17,6 +17,15 @@ exactly those with a leading `≈`.
 **Everything unmarked is exact**: event counts, error counts, session counts,
 views, crash counts, issue `times_seen`, list pages, and every drill-down.
 
+One unmarked figure is coarse by design: **Last seen on Users and Devices**
+(and every *Last seen* window over them, including the Active counts) is
+accurate to **five minutes**. Ingest rewrites a person's or device's stored
+`last_seen` only when the new signal is more than five minutes past it
+(`sauron_db::batch::LAST_SEEN_RESOLUTION`, migration 86), so it can trail the
+newest signal by up to that much and never leads it. *First seen* is exact.
+Before that, every signal rewrote the column on five tables, which kept every
+update off the HOT path and bloated their `last_seen` indexes past 30 GB.
+
 ## Semantic changes that ride along
 
 - **DAU/WAU/MAU are calendar-day (UTC) windows** — "today", "last 7 days",
