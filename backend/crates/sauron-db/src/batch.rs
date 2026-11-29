@@ -59,6 +59,55 @@ use uuid::Uuid;
 use crate::models::{NewAnalyticsEvent, NewErrorEvent, NewIssue, NewTransaction};
 use crate::schema::*;
 
+/// How far a stored `last_seen` may trail the newest signal before ingest
+/// writes it again: five minutes.
+///
+/// Every signal used to rewrite `last_seen` on `event_users`, `devices`,
+/// `event_user_environments`, `person_releases` and `device_environments`
+/// (~45.7M updates per table on production by November 2026). An UPDATE that
+/// changes an indexed column can never be HOT, so each one added an entry to
+/// every index on the table, and the `last_seen` indexes bloated to 4-10 GB
+/// each. Now the conflict arms move `last_seen` only when the incoming value
+/// is MORE than this past the stored one (`throttled_last_seen`), and the
+/// `event_users` touch skips the row outright (`last_seen_is_stale`). The
+/// counters, `first_seen` and the descriptor columns are written exactly as
+/// before, so a counter-only update leaves every indexed column of `devices`,
+/// `device_environments` and `person_releases` unchanged and can stay on its
+/// heap page (migration `2026-11-29-000086` sets `fillfactor = 80` for the
+/// room, and drops the three `last_seen` indexes nothing read).
+///
+/// The cost is staleness, bounded: a stored `last_seen` is never later than
+/// the newest signal and never more than this earlier than it. `first_seen`
+/// is exact. A reader that compares `last_seen` with an event-time bound
+/// must allow for the lag; [`crate::identity_merge::cold_alias_map`] does.
+///
+/// Both ingest paths apply it (`INGEST_BATCH_WRITES=0` selects the per-item
+/// one), but they need not land the same value: the batched path folds a
+/// batch to its latest signal before the comparison, the per-item path
+/// compares one signal at a time. Both stay inside the bound.
+pub const LAST_SEEN_RESOLUTION: chrono::TimeDelta = chrono::TimeDelta::minutes(5);
+
+/// `incoming > {table}.last_seen + LAST_SEEN_RESOLUTION`: whether a write of
+/// `incoming` (`EXCLUDED.last_seen`, or `now()` for `event_users`) should
+/// move `last_seen` at all. See [`LAST_SEEN_RESOLUTION`].
+pub(crate) fn last_seen_is_stale(table: &str, incoming: &str) -> String {
+    format!(
+        "{incoming} > {table}.last_seen + interval '{} seconds'",
+        LAST_SEEN_RESOLUTION.num_seconds()
+    )
+}
+
+/// The `last_seen = …` right-hand side for an `ON CONFLICT DO UPDATE` arm
+/// whose other columns must still be written: `GREATEST(stored, incoming)`,
+/// except that an advance of [`LAST_SEEN_RESOLUTION`] or less keeps the
+/// stored value.
+pub(crate) fn throttled_last_seen(table: &str, incoming: &str) -> String {
+    format!(
+        "CASE WHEN {} THEN {incoming} ELSE {table}.last_seen END",
+        last_seen_is_stale(table, incoming)
+    )
+}
+
 /// Group an error batch into issues, one statement.
 ///
 /// Returns `(app_id, fingerprint, issue_id)` for every input row so the caller
@@ -452,7 +501,7 @@ pub async fn bump_devices(conn: &mut AsyncPgConnection, rows: &[DeviceBump]) -> 
     ix.sort_unstable_by(|&a, &b| {
         (rows[a].app_id, &rows[a].device_key).cmp(&(rows[b].app_id, &rows[b].device_key))
     });
-    diesel::sql_query(
+    diesel::sql_query(format!(
         "INSERT INTO devices \
            (app_id, device_key, family, model, os_name, os_version, arch, browser, \
             last_distinct_id, first_seen, last_seen, events_count, errors_count) \
@@ -464,7 +513,7 @@ pub async fn bump_devices(conn: &mut AsyncPgConnection, rows: &[DeviceBump]) -> 
               AS t(app_id, device_key, family, model, os_name, os_version, arch, browser, \
                    last_distinct_id, first_at, last_at, events_delta, errors_delta) \
          ON CONFLICT (app_id, device_key) DO UPDATE SET \
-            last_seen = GREATEST(devices.last_seen, EXCLUDED.last_seen), \
+            last_seen = {last_seen}, \
             first_seen = LEAST(devices.first_seen, EXCLUDED.first_seen), \
             events_count = devices.events_count + EXCLUDED.events_count, \
             errors_count = devices.errors_count + EXCLUDED.errors_count, \
@@ -476,7 +525,8 @@ pub async fn bump_devices(conn: &mut AsyncPgConnection, rows: &[DeviceBump]) -> 
             arch = COALESCE(EXCLUDED.arch, devices.arch), \
             browser = COALESCE(EXCLUDED.browser, devices.browser), \
             updated_at = now()",
-    )
+        last_seen = throttled_last_seen("devices", "EXCLUDED.last_seen"),
+    ))
     .bind::<Array<SqlUuid>, _>(ix.iter().map(|&i| rows[i].app_id).collect::<Vec<_>>())
     .bind::<Array<Text>, _>(
         ix.iter()
@@ -584,7 +634,7 @@ pub async fn bump_person_envs(
                 rows[b].environment_id.unwrap_or(nil),
             ))
     });
-    diesel::sql_query(
+    diesel::sql_query(format!(
         "INSERT INTO event_user_environments \
            (app_id, distinct_id, environment_id, first_seen, last_seen, \
             events_count, errors_count, sessions_count) \
@@ -598,12 +648,13 @@ pub async fn bump_person_envs(
                       COALESCE(environment_id, '00000000-0000-0000-0000-000000000000'::uuid)) \
          DO UPDATE SET \
             first_seen = LEAST(event_user_environments.first_seen, EXCLUDED.first_seen), \
-            last_seen = GREATEST(event_user_environments.last_seen, EXCLUDED.last_seen), \
+            last_seen = {last_seen}, \
             events_count = event_user_environments.events_count + EXCLUDED.events_count, \
             errors_count = event_user_environments.errors_count + EXCLUDED.errors_count, \
             sessions_count = event_user_environments.sessions_count + EXCLUDED.sessions_count, \
             updated_at = now()",
-    )
+        last_seen = throttled_last_seen("event_user_environments", "EXCLUDED.last_seen"),
+    ))
     .bind::<Array<SqlUuid>, _>(ix.iter().map(|&i| rows[i].app_id).collect::<Vec<_>>())
     .bind::<Array<Text>, _>(
         ix.iter()
@@ -683,7 +734,7 @@ pub async fn bump_person_releases(
                 rows[b].environment_id.unwrap_or(nil),
             ))
     });
-    diesel::sql_query(
+    diesel::sql_query(format!(
         "INSERT INTO person_releases \
            (app_id, environment_id, release, distinct_id, first_seen, last_seen, \
             events_count, errors_count, sessions_count) \
@@ -697,12 +748,13 @@ pub async fn bump_person_releases(
                       COALESCE(environment_id, '00000000-0000-0000-0000-000000000000'::uuid)) \
          DO UPDATE SET \
             first_seen = LEAST(person_releases.first_seen, EXCLUDED.first_seen), \
-            last_seen = GREATEST(person_releases.last_seen, EXCLUDED.last_seen), \
+            last_seen = {last_seen}, \
             events_count = person_releases.events_count + EXCLUDED.events_count, \
             errors_count = person_releases.errors_count + EXCLUDED.errors_count, \
             sessions_count = person_releases.sessions_count + EXCLUDED.sessions_count, \
             updated_at = now()",
-    )
+        last_seen = throttled_last_seen("person_releases", "EXCLUDED.last_seen"),
+    ))
     .bind::<Array<SqlUuid>, _>(ix.iter().map(|&i| rows[i].app_id).collect::<Vec<_>>())
     .bind::<Array<Nullable<SqlUuid>>, _>(
         ix.iter()
@@ -790,7 +842,7 @@ pub async fn bump_device_envs(
                 rows[b].environment_id.unwrap_or(nil),
             ))
     });
-    diesel::sql_query(
+    diesel::sql_query(format!(
         "INSERT INTO device_environments \
            (app_id, device_key, environment_id, first_seen, last_seen, \
             events_count, errors_count, sessions_count) \
@@ -804,12 +856,13 @@ pub async fn bump_device_envs(
                       COALESCE(environment_id, '00000000-0000-0000-0000-000000000000'::uuid)) \
          DO UPDATE SET \
             first_seen = LEAST(device_environments.first_seen, EXCLUDED.first_seen), \
-            last_seen = GREATEST(device_environments.last_seen, EXCLUDED.last_seen), \
+            last_seen = {last_seen}, \
             events_count = device_environments.events_count + EXCLUDED.events_count, \
             errors_count = device_environments.errors_count + EXCLUDED.errors_count, \
             sessions_count = device_environments.sessions_count + EXCLUDED.sessions_count, \
             updated_at = now()",
-    )
+        last_seen = throttled_last_seen("device_environments", "EXCLUDED.last_seen"),
+    ))
     .bind::<Array<SqlUuid>, _>(ix.iter().map(|&i| rows[i].app_id).collect::<Vec<_>>())
     .bind::<Array<Text>, _>(
         ix.iter()
@@ -950,6 +1003,14 @@ pub async fn bump_workflows(
 }
 
 /// Advance `last_seen` for N `(app_id, distinct_id)` pairs, one statement.
+///
+/// Throttled like the rollups ([`LAST_SEEN_RESOLUTION`]), but more strongly:
+/// a touch writes nothing else, so while the stored value is fresh the
+/// conflict arm's `WHERE` leaves the row as it is — locked to COMMIT, so the
+/// module's ordering rule still holds, but no new row version and no index
+/// entry. A person active all day costs one heap write per window, not one per
+/// batch.
+///
 /// Column list matches [`crate::repo::touch_event_user`] exactly — deliberately
 /// *not* widened to include the identification columns, for the
 /// old-schema-after-RPM-upgrade reason documented on
@@ -965,12 +1026,14 @@ pub async fn touch_event_users(
     // the same order — see the module's ordering rule.
     let mut ix: Vec<usize> = (0..rows.len()).collect();
     ix.sort_unstable_by(|&a, &b| (rows[a].0, &rows[a].1).cmp(&(rows[b].0, &rows[b].1)));
-    diesel::sql_query(
+    diesel::sql_query(format!(
         "INSERT INTO event_users (app_id, distinct_id) \
          SELECT app_id, distinct_id FROM unnest($1::uuid[], $2::text[]) \
               AS t(app_id, distinct_id) \
-         ON CONFLICT (app_id, distinct_id) DO UPDATE SET last_seen = now(), updated_at = now()",
-    )
+         ON CONFLICT (app_id, distinct_id) DO UPDATE SET last_seen = now(), updated_at = now() \
+         WHERE {stale}",
+        stale = last_seen_is_stale("event_users", "now()"),
+    ))
     .bind::<Array<SqlUuid>, _>(ix.iter().map(|&i| rows[i].0).collect::<Vec<_>>())
     .bind::<Array<Text>, _>(ix.iter().map(|&i| rows[i].1.clone()).collect::<Vec<_>>())
     .execute(conn)

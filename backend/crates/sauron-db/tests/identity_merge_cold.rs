@@ -69,6 +69,58 @@ async fn a_not_cold_stale_alias_is_excluded() {
     db.cleanup().await;
 }
 
+/// The span's END is `max(event_user_environments.last_seen)`, which ingest
+/// lets trail the alias's newest signal by up to `LAST_SEEN_RESOLUTION`. An
+/// alias whose recorded span ends just before the window may still have a
+/// signal inside it, so the prune allows that much slack — and no more.
+#[tokio::test]
+async fn the_window_prune_allows_for_last_seen_lag() {
+    let Some(db) = TestDb::setup().await else {
+        panic!("TEST_DATABASE_URL unset — this test must not silently skip");
+    };
+    let ids = db.seed_two_envs().await;
+    let now = Utc::now();
+    let from = now - Duration::days(7);
+    let lag = sauron_db::batch::LAST_SEEN_RESOLUTION;
+    seed(
+        &db,
+        ids.app_id,
+        "anon_lagging",
+        "done",
+        Some(now - Duration::days(30)),
+        Some(from - lag + Duration::seconds(30)),
+        true,
+    )
+    .await;
+    seed(
+        &db,
+        ids.app_id,
+        "anon_gone",
+        "done",
+        Some(now - Duration::days(30)),
+        Some(from - lag - Duration::seconds(30)),
+        true,
+    )
+    .await;
+
+    let mut conn = db.conn().await;
+    let map: Vec<String> = cold_alias_map(&mut conn, ids.app_id, from, now)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.alias)
+        .collect();
+    assert_eq!(
+        map,
+        vec!["anon_lagging".to_string()],
+        "a span ending within the resolution before the window is kept, one ending \
+         further back is pruned"
+    );
+
+    drop(conn);
+    db.cleanup().await;
+}
+
 /// Window pruning: an alias whose activity does not overlap the query window
 /// cannot affect its answer.
 #[tokio::test]

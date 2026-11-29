@@ -1479,6 +1479,12 @@ pub struct AliasEntry {
 /// * `cold_stale = false` — every row was still hot when the merge ran, so the
 ///   rewrite fixed them before export and Parquet is already correct.
 /// * span vs. window — the alias was never active in the queried range.
+///   `alias_last_seen` is `max(event_user_environments.last_seen)`, which
+///   ingest lets trail the alias's newest signal by up to
+///   [`crate::batch::LAST_SEEN_RESOLUTION`], so the window's start is moved
+///   back by that much before it is compared: an alias whose last signal sits
+///   just inside the window must not be pruned on a span that stopped short of
+///   it. An extra edge costs one overlay row; a missing one is a double count.
 ///
 /// `state <> 'done'` short-circuits both. Until the fold runs, the span is NULL
 /// and `cold_stale` is its conservative default, so pruning on either would
@@ -1599,7 +1605,8 @@ pub async fn cold_alias_map(
                              WHERE c.app_id = m.app_id AND c.alias_id = m.distinct_id)",
     )
     .bind::<SqlUuid, _>(app_id)
-    .bind::<Timestamptz, _>(from)
+    // Only arm 4 reads `$2`; see the "span vs. window" bullet above.
+    .bind::<Timestamptz, _>(from - crate::batch::LAST_SEEN_RESOLUTION)
     .bind::<Timestamptz, _>(to)
     .load(conn)
     .await

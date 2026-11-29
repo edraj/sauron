@@ -222,7 +222,7 @@ Picking the column is what makes "new" askable. A person first seen a year ago
 but active yesterday matches a *Last seen* window and not a *First seen* one, so
 `First seen · in the last · 7 days` is the list of people who arrived this week.
 
-Two details worth knowing:
+Three details worth knowing:
 
 - **The filter governs the table, not the charts.** The stat tiles and graphs
   above each table keep their own range picker, because it cannot express a
@@ -234,6 +234,9 @@ Two details worth knowing:
   shows, which is environment-scoped when an environment is selected. So under an
   environment, a person's "first seen" is when they first appeared *in that
   environment*.
+- **Last seen is accurate to five minutes.** To keep ingest cheap, a person's or
+  device's *Last seen* is rewritten at most every five minutes, so it can trail
+  their newest event by up to that much (never lead it). *First seen* is exact.
 
 Every list bounds its window at 365 days. If your request was wider, the response
 says so rather than silently narrowing it, and the UI surfaces that.

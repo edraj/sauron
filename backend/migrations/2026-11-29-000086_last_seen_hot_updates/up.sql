@@ -1,0 +1,114 @@
+-- Let the per-signal rollup updates go HOT, and drop the three `last_seen`
+-- indexes nothing reads.
+--
+-- MEASURED on production (events.oodi.iq, PostgreSQL 18.4, read-only, 28-29 Nov
+-- 2026). Every ingested signal rewrote `last_seen` on five tables, ~45.7M
+-- updates each, and the five indexes that carry `last_seen` were huge and
+-- almost never read (idx_scan, counted since at least 28 Oct):
+--
+--   event_user_env_last_seen_idx   (app_id, environment_id, last_seen DESC)  9.5 GB   0 scans
+--   event_users_app_last_seen_idx  (app_id, last_seen DESC)                  8.9 GB   9 scans, last 11 Nov
+--   person_releases_last_seen_idx  (app_id, release, last_seen DESC)         5.3 GB  69 scans, last 8 Nov
+--   device_env_app_env_idx         (app_id, environment_id, last_seen DESC)  5.2 GB   0 scans
+--   devices_app_last_seen_idx      (app_id, last_seen DESC)                  4.1 GB   0 scans
+--
+-- An UPDATE that changes an indexed column cannot be HOT, so with `last_seen`
+-- indexed no update was: event_user_environments ran 0.09% HOT, event_users
+-- 2%. Every update added an entry to EVERY index on its table, and the
+-- `last_seen` ones bloated most: the moved key lands at the newest end of the
+-- index and the old entry's page is only reclaimed by VACUUM, whereas an
+-- unchanged key lets bottom-up deletion clear old versions in place. The
+-- same-shaped `first_seen` indexes, whose key never moves, are 0.2-1.3 GB.
+-- Together ~33 GB of a 151 GB disk, regrowing ~0.25-0.3 GB/day.
+--
+-- THE FIX IS MOSTLY IN THE WRITE PATH, NOT HERE. HOT is decided per update:
+-- an update that leaves every indexed column as it was can stay on its heap
+-- page with no new index entries, whatever indexes exist. So ingest now moves
+-- `last_seen` only when it is more than `sauron_db::batch::LAST_SEEN_RESOLUTION`
+-- (5 minutes) stale; the counters, `first_seen` and the device descriptors
+-- are written as before. That makes the counter-only updates of `devices`,
+-- `device_environments` and `person_releases` HOT-eligible, and skips the
+-- `event_users` touch outright while it is fresh. It does NOT make
+-- `event_user_environments` HOT: its three counter indexes
+-- (event_user_env_{events,errors,sessions}_idx) change on every update.
+--
+-- WHAT THIS MIGRATION DOES, with the reader of each index:
+--
+-- Dropped -- nothing can walk them in `last_seen` order, and production
+-- never chose them:
+--
+--   * event_user_env_last_seen_idx. Every reader of the table aggregates a
+--     person's rows (GROUP BY / min / max) BEFORE it filters or sorts on
+--     `last_seen`: the scoped Users list (`list_persons_rollup_sql`), the
+--     person detail, retention cohorts and dormant users. Their
+--     (app_id, environment_id) prefix is served by event_user_env_first_seen_idx
+--     and the three count indexes; the identity merge by event_user_env_key_idx.
+--   * device_env_app_env_idx. Built so "the trailing last_seen serves the
+--     default ordering", but `list_devices` / `list_device_groups` sum a
+--     device's rows (GROUP BY app_id, device_key) before ordering, so it never
+--     could. The (app_id, environment_id) prefix is served by
+--     device_env_app_env_first_seen_idx, the per-device membership probe by
+--     device_env_app_device_idx.
+--   * devices_app_last_seen_idx. The one code reader is `list_devices` /
+--     `count_devices`: the `last_seen >= $2` window on every scope, and the
+--     `ORDER BY last_seen DESC` default under "All environments". 0 scans in a
+--     month: the dashboard selects an environment, and the scoped shapes
+--     order by the rollup's aggregate, not this column. Without it the
+--     unscoped page reads one app's devices and sorts them -- the same
+--     O(devices) the environment-scoped page already pays on every request.
+--
+-- Kept -- a screen walks them in order and stops at a page or a window edge:
+--
+--   * event_users_app_last_seen_idx (9 scans). The Users list under "All
+--     environments", sorted by Last seen (its default): `person_page_first`
+--     cuts the page inside `event_users` with ORDER BY last_seen DESC LIMIT,
+--     which is the fix for that page timing out at 3.5M persons; also the
+--     `last_seen >= $from` windows of `count_persons` and `user_stats`. With
+--     the touch skipped while fresh, it gets one entry per active person per
+--     5 minutes instead of one per batch.
+--   * person_releases_last_seen_idx (69 scans). The Users page with a release
+--     picked: its persons list walks representative rows in this index's order
+--     and stops after one page, and `rollups::release::user_stats`' Active legs
+--     read the window's slice. person_releases_person_idx
+--     (app_id, distinct_id, last_seen DESC) also stays: the "current release"
+--     probe. Neither blocks HOT once `last_seen` stops moving on every update.
+--
+-- fillfactor = 80 on all five tables: a HOT update has to fit its new version
+-- on the SAME heap page, and at the default 100 a full page has no room for
+-- it. The setting applies only to pages written from now on; existing pages
+-- gain room only as VACUUM prunes them. The operator can rewrite a table to
+-- apply it everywhere -- VACUUM FULL (ACCESS EXCLUSIVE for the whole rewrite)
+-- or pg_repack (online) -- whenever convenient.
+--
+-- Plain DROP INDEX, not CONCURRENTLY, and not by choice: diesel runs every
+-- migration in a transaction, and even with `run_in_transaction = false` (no
+-- migration here uses it) it sends the file as ONE multi-statement query,
+-- which Postgres also runs as one implicit transaction -- `DROP INDEX
+-- CONCURRENTLY` is refused in both (checked on PostgreSQL 18.3). A plain drop
+-- needs ACCESS EXCLUSIVE on its table only long enough to unlink the index,
+-- but holds it to COMMIT, so the order below is deliberate:
+--
+--   1. The five ALTERs first. SHARE UPDATE EXCLUSIVE does not conflict with
+--      ingest's ROW EXCLUSIVE, so waiting for them blocks nobody, and once
+--      held they keep autovacuum (including an uncancellable anti-wraparound
+--      run) off all five tables for the rest of the transaction.
+--   2. Then the three DROPs, which wait only for transactions already running
+--      on their table. Both lists follow the ingest transaction's table order
+--      (`batch::write_rows_once`: event_users, devices, event_user_environments,
+--      person_releases, device_environments), so a concurrent batch waits
+--      behind the migration instead of deadlocking with it.
+--
+-- IF EXISTS on every drop: the operator rebuilt all five indexes with REINDEX
+-- CONCURRENTLY under the same names before this shipped (or may drop these
+-- three by hand first), and sauron-migrate runs at service start, so the file
+-- must apply whether or not each index is still there.
+
+ALTER TABLE event_users             SET (fillfactor = 80);
+ALTER TABLE devices                 SET (fillfactor = 80);
+ALTER TABLE event_user_environments SET (fillfactor = 80);
+ALTER TABLE person_releases         SET (fillfactor = 80);
+ALTER TABLE device_environments     SET (fillfactor = 80);
+
+DROP INDEX IF EXISTS devices_app_last_seen_idx;
+DROP INDEX IF EXISTS event_user_env_last_seen_idx;
+DROP INDEX IF EXISTS device_env_app_env_idx;
