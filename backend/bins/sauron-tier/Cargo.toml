@@ -20,3 +20,10 @@ chrono.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+# `tests/default_sweep.rs` seeds and inspects a real database, and reads the
+# Parquet it writes, beside the module it includes by `#[path]`.
+diesel.workspace = true
+diesel-async.workspace = true
+duckdb = { version = "1", default-features = false }

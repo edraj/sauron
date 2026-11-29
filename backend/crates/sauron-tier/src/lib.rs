@@ -4,6 +4,7 @@
 
 pub mod disk;
 pub mod duck;
+pub mod late;
 pub mod layout;
 pub mod merge;
 pub mod plan;

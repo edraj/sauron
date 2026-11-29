@@ -24,6 +24,7 @@ pub mod schema;
 pub mod scope;
 pub mod sketch;
 pub mod stack_pool;
+pub mod tier_default;
 
 pub use pool::{
     build_pool, build_pool_with_statement_timeout, conn, is_statement_timeout,
