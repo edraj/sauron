@@ -2,14 +2,18 @@
 //!
 //! Each cycle, per tiered table: pre-create upcoming partitions, export aged
 //! partitions to Parquet (copy → verify counts → advance watermark), then drop
-//! partitions that are below the watermark AND older than the drop lag. Nothing
-//! is ever deleted: a partition is dropped only after its rows are verified in
-//! Parquet, which is the permanent copy.
+//! partitions that are below the watermark AND older than the drop lag, then
+//! move late rows out of the DEFAULT partition (see [`default_sweep`]). Nothing
+//! is ever deleted: a partition is dropped, and a late row deleted, only after
+//! its rows are verified in Parquet, which is the permanent copy.
 
+mod default_sweep;
 mod purge;
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context;
 use chrono::{DateTime, Utc};
 use tracing::{info, warn};
 
@@ -46,9 +50,34 @@ async fn main() -> anyhow::Result<()> {
         Err(e) => warn!(error = %e, "could not clear the export staging directory"),
     }
 
+    // Likewise before the restore executor starts: finish any DEFAULT-partition
+    // sweep batch a previous process left open (see `default_sweep`). Failing
+    // here is not fatal; every cycle tries again before starting a new batch.
+    match conn(&pool).await {
+        Ok(mut c) => match default_sweep::finish_all_open(&mut c, &cfg.tier_cold_path).await {
+            Ok((0, _)) => {}
+            Ok((batches, moved)) => info!(
+                batches,
+                moved, "finished default-partition batches left open by a previous process"
+            ),
+            Err(e) => {
+                let error =
+                    sauron_tier::duck::redact_pg_secrets(&format!("{e:#}"), &cfg.database_url);
+                warn!(%error, "could not finish open default-partition batches");
+            }
+        },
+        Err(e) => warn!(error = %e, "could not finish open default-partition batches"),
+    }
+
     // Set on SIGTERM. The tiering loop checks it between partitions, so a
     // stop waits for the export in progress instead of killing it.
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+
+    // Held by a restore for its whole run and by each DEFAULT-partition sweep
+    // batch. Pins are only ever created by a restore, so under this lock no
+    // pin can appear over a batch in flight: the sweep could otherwise move a
+    // late row out of a range the restore is about to serve from Postgres.
+    let cold_lock = Arc::new(tokio::sync::Mutex::new(()));
 
     // Two independent loops, not one. Tiering runs hourly by default; a restore
     // is a human waiting on a button and needs a seconds-scale poll. Folding the
@@ -57,7 +86,8 @@ async fn main() -> anyhow::Result<()> {
     let restore = {
         let pool = pool.clone();
         let cfg = cfg.clone();
-        tokio::spawn(async move { restore_loop(pool, cfg).await })
+        let cold_lock = cold_lock.clone();
+        tokio::spawn(async move { restore_loop(pool, cfg, cold_lock).await })
     };
 
     // The admin data purge. Here rather than in `sauron-inspector` (where the
@@ -71,7 +101,8 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(async move { purge::purge_loop(pool, cfg).await })
     };
 
-    let mut tiering = tokio::spawn(async move { tier_loop(pool, cfg, gran, stop_rx).await });
+    let mut tiering =
+        tokio::spawn(async move { tier_loop(pool, cfg, gran, stop_rx, cold_lock).await });
 
     // No loop returns on its own. If any task dies the process should too,
     // rather than silently continuing with part of its job undone.
@@ -118,9 +149,10 @@ async fn tier_loop(
     cfg: Config,
     gran: Granularity,
     mut stop: tokio::sync::watch::Receiver<bool>,
+    cold_lock: Arc<tokio::sync::Mutex<()>>,
 ) {
     loop {
-        if let Err(e) = cycle(&pool, &cfg, gran, &stop).await {
+        if let Err(e) = cycle(&pool, &cfg, gran, &stop, &cold_lock).await {
             // `{:#}`, not `%e`: anyhow's Display prints only the outermost
             // context ("export failed; removed 1 partial file(s)") and drops
             // the cause — which is how a production export failed for a day
@@ -149,6 +181,7 @@ async fn cycle(
     cfg: &Config,
     gran: Granularity,
     stop: &tokio::sync::watch::Receiver<bool>,
+    cold_lock: &tokio::sync::Mutex<()>,
 ) -> anyhow::Result<()> {
     // Resolve the rotation age once per cycle, not once per process. The value is
     // operator-tunable at runtime (`runtime_settings['tier.hot_days']`), so a
@@ -210,13 +243,18 @@ async fn cycle(
         );
     }
 
-    let (hot_days, drop_lag_hours) = disk_adjusted(cfg, hot_days);
+    let (hot_days, drop_lag_hours, disk_critical) = disk_adjusted(cfg, hot_days);
 
     for t in TIERED_TABLES {
         if *stop.borrow() {
             break;
         }
-        let result = tier_table(pool, cfg, gran, t, hot_days, drop_lag_hours, stop).await;
+        let pace = TablePace {
+            hot_days,
+            drop_lag_hours,
+            disk_critical,
+        };
+        let result = tier_table(pool, cfg, gran, t, pace, stop, cold_lock).await;
         record_health(pool, &cfg.database_url, t.name, &result).await;
         if let Err(e) = &result {
             // Scrubbed like `last_error`: a DuckDB connect failure quotes the
@@ -229,8 +267,20 @@ async fn cycle(
     Ok(())
 }
 
+/// How one table is tiered this cycle.
+#[derive(Debug, Clone, Copy)]
+struct TablePace {
+    hot_days: i64,
+    drop_lag_hours: i64,
+    /// Free disk is below `tier_disk_emergency_pct`: the DEFAULT-partition
+    /// sweep is skipped. It frees nothing for anyone else until a vacuum, and
+    /// costs WAL and Parquet on the disk that is running out.
+    disk_critical: bool,
+}
+
 /// The rotation age and drop lag for this cycle, after looking at free space
-/// on the cold-storage filesystem (usually also the Postgres disk).
+/// on the cold-storage filesystem (usually also the Postgres disk), and
+/// whether that space is critically low.
 ///
 /// Below `tier_disk_emergency_pct` free, the cycle tiers on
 /// `tier_emergency_hot_days` and skips the drop lag. Every safety check on a
@@ -238,8 +288,8 @@ async fn cycle(
 /// ranges are kept -- so the only thing traded away is how long a partition
 /// sits in both tiers. That is the right trade when the alternative is
 /// Postgres aborting on a full disk.
-fn disk_adjusted(cfg: &Config, hot_days: i64) -> (i64, i64) {
-    let normal = (hot_days, cfg.tier_drop_lag_hours);
+fn disk_adjusted(cfg: &Config, hot_days: i64) -> (i64, i64, bool) {
+    let normal = (hot_days, cfg.tier_drop_lag_hours, false);
     // The cold directory does not exist before the first export; its nearest
     // existing ancestor is on the same filesystem in every sane layout.
     let path = std::path::Path::new(&cfg.tier_cold_path);
@@ -279,7 +329,7 @@ fn disk_adjusted(cfg: &Config, hot_days: i64) -> (i64, i64) {
                 hot_days = emergency,
                 "disk space is critical; tiering in emergency mode this cycle (shorter rotation age, no drop lag)"
             );
-            (emergency, 0)
+            (emergency, 0, true)
         }
     }
 }
@@ -349,16 +399,20 @@ async fn warn_if_behind(pool: &PgPool, gran: Granularity, table: &str, hot_days:
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn tier_table(
     pool: &PgPool,
     cfg: &Config,
     gran: Granularity,
     t: &TieredTable,
-    hot_days: i64,
-    drop_lag_hours: i64,
+    pace: TablePace,
     stop: &tokio::sync::watch::Receiver<bool>,
+    cold_lock: &tokio::sync::Mutex<()>,
 ) -> anyhow::Result<()> {
+    let TablePace {
+        hot_days,
+        drop_lag_hours,
+        disk_critical,
+    } = pace;
     let now = Utc::now();
     let mut c = conn(pool).await?;
 
@@ -533,6 +587,45 @@ async fn tier_table(
         }
     }
 
+    // 5. Late rows in the DEFAULT partition, below the dropped boundary, go to
+    //    cold storage. After the drops, which move `dropped_thru` — the
+    //    sweep's upper bound — and before the stack-pool GC, which can then
+    //    free the blobs of the error rows it moved. A failure is returned at
+    //    the end like an export failure; it must not skip the GC.
+    let swept: anyhow::Result<()> = if disk_critical {
+        warn!(
+            table = t.name,
+            "disk space is critical; not moving late rows out of the default partition this cycle"
+        );
+        Ok(())
+    } else {
+        let sweep_cfg = default_sweep::SweepConfig {
+            pg_url: cfg.database_url.clone(),
+            cold_path: cfg.tier_cold_path.clone(),
+            batch_rows: cfg.tier_default_batch_rows,
+            max_rows: cfg.tier_default_max_rows,
+            interval: chrono::Duration::hours(cfg.tier_default_interval_hours.max(0)),
+        };
+        default_sweep::sweep_table(&mut c, &sweep_cfg, t.name, cold_lock, stop)
+            .await
+            .map(|report| {
+                if let Some(why) = report.skipped {
+                    if report.batches > 0 {
+                        info!(
+                            table = t.name,
+                            batches = report.batches,
+                            moved = report.moved,
+                            why,
+                            "default-partition sweep finished open batches only"
+                        );
+                    } else {
+                        tracing::debug!(table = t.name, why, "default-partition sweep skipped");
+                    }
+                }
+            })
+            .context("moving late rows out of the default partition")
+    };
+
     {
         // Tier 1 stack-pool GC. Partition DROP just above is the event that
         // orphans `error_stack_blobs` rows — a trace's referencing events age
@@ -553,13 +646,18 @@ async fn tier_table(
             info!(swept, "swept unreferenced error_stack_blobs");
         }
     }
-    match (precreated, exported) {
+    let first = match (precreated, exported) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(e), Ok(())) => Err(e.context("pre-creating partitions")),
         (Ok(()), Err(e)) => Err(e),
         (Err(pre), Err(e)) => {
             Err(e.context(format!("also failed pre-creating partitions: {pre:#}")))
         }
+    };
+    match (first, swept) {
+        (Ok(()), swept) => swept,
+        (Err(e), Ok(())) => Err(e),
+        (Err(e), Err(sw)) => Err(e.context(format!("also failed {sw:#}"))),
     }
 }
 
@@ -727,14 +825,14 @@ const PIN_WARN_DAYS: i64 = 7;
 /// re-deleting and re-inserting the same rows.
 const RESTORE_MAX_ATTEMPTS: i32 = 3;
 
-async fn restore_loop(pool: PgPool, cfg: Config) {
+async fn restore_loop(pool: PgPool, cfg: Config, cold_lock: Arc<tokio::sync::Mutex<()>>) {
     // Distinct per process. The claim's "this worker's own running job" arm
     // keys on it, so two workers sharing an id would each think the other's job
     // was theirs to resume.
     let worker_id = format!("sauron-tier-{}-{}", std::process::id(), Uuid::new_v4());
     info!(worker = %worker_id, poll_secs = cfg.restore_poll_secs, "restore executor started");
     loop {
-        match run_one_restore(&pool, &cfg, &worker_id).await {
+        match run_one_restore(&pool, &cfg, &worker_id, &cold_lock).await {
             // Did work — look again immediately rather than sleeping, so a
             // queue of restores drains back to back.
             Ok(true) => continue,
@@ -750,12 +848,21 @@ async fn restore_loop(pool: PgPool, cfg: Config) {
 }
 
 /// Claim and run at most one restore. Returns whether a job was claimed.
-async fn run_one_restore(pool: &PgPool, cfg: &Config, worker_id: &str) -> anyhow::Result<bool> {
+async fn run_one_restore(
+    pool: &PgPool,
+    cfg: &Config,
+    worker_id: &str,
+    cold_lock: &tokio::sync::Mutex<()>,
+) -> anyhow::Result<bool> {
     let mut c = conn(pool).await?;
     let Some(job) = repo::claim_one_restore_job(&mut c, worker_id, cfg.restore_lease_secs).await?
     else {
         return Ok(false);
     };
+    // For the whole job: its pin, and the rows it inserts under it, must not
+    // interleave with a DEFAULT-partition sweep batch (see `main`). A batch is
+    // bounded, so the wait is short; the lease is far longer.
+    let _cold = cold_lock.lock().await;
 
     // Both of these are already enforced by the `restore_jobs.table_name` CHECK,
     // but the value is interpolated into SQL downstream and a defence that only

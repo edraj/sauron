@@ -1746,6 +1746,17 @@ pub struct TieringHealth {
     pub consecutive_failures: i32,
     pub last_error: Option<String>,
     pub last_error_at: Option<DateTime<Utc>>,
+    /// Late rows moved from the table's DEFAULT partition to cold storage, all
+    /// time (migration 000087). `default` here and below so a report cached
+    /// before the columns existed still deserializes.
+    #[serde(default)]
+    pub default_rows_moved: i64,
+    /// When the DEFAULT-partition sweep last ran for this table.
+    #[serde(default)]
+    pub default_last_sweep_at: Option<DateTime<Utc>>,
+    /// When a sweep last found nothing more it was allowed to move.
+    #[serde(default)]
+    pub default_caught_up_at: Option<DateTime<Utc>>,
 }
 
 /// One cold-data restore, from request to completion.

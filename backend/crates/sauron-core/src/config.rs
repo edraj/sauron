@@ -124,6 +124,20 @@ pub struct Config {
     /// Rotation age used in emergency mode, if lower than the normal one.
     /// `TIER_EMERGENCY_HOT_DAYS`, default 3, never below 1.
     pub tier_emergency_hot_days: i64,
+    /// Most late rows one DEFAULT-partition sweep batch moves to cold storage,
+    /// and so the most rows in one of its Parquet files.
+    /// `TIER_DEFAULT_BATCH_ROWS`, default 50,000, never below 1,000.
+    pub tier_default_batch_rows: i64,
+    /// Most late rows the sweep moves per table per tier cycle, so a large
+    /// backlog drains over several cycles instead of holding up the rest of
+    /// tiering. `TIER_DEFAULT_MAX_ROWS`, default 1,000,000; `0` turns the
+    /// sweep off.
+    pub tier_default_max_rows: i64,
+    /// Hours a table's sweep waits after one that found nothing left to move.
+    /// Late rows arrive all the time; sweeping every cycle would write a small
+    /// file per app and month each time. `TIER_DEFAULT_INTERVAL_HOURS`,
+    /// default 24.
+    pub tier_default_interval_hours: i64,
     /// Days of raw `sessions` rows to keep; `0` (the default) keeps them
     /// forever. Enforced by dropping whole day partitions — sessions have no
     /// cold copy, the session-day rollups are the surviving record. Non-zero
@@ -381,6 +395,12 @@ impl std::fmt::Debug for Config {
             .field("tier_disk_warn_pct", &self.tier_disk_warn_pct)
             .field("tier_disk_emergency_pct", &self.tier_disk_emergency_pct)
             .field("tier_emergency_hot_days", &self.tier_emergency_hot_days)
+            .field("tier_default_batch_rows", &self.tier_default_batch_rows)
+            .field("tier_default_max_rows", &self.tier_default_max_rows)
+            .field(
+                "tier_default_interval_hours",
+                &self.tier_default_interval_hours,
+            )
             .field("session_retention_days", &self.session_retention_days)
             .field("search_scan_clamp_days", &self.search_scan_clamp_days)
             .field("symbols_cache_mb", &self.symbols_cache_mb)
@@ -908,6 +928,9 @@ impl Config {
             tier_disk_warn_pct: parse("TIER_DISK_WARN_PCT", 15),
             tier_disk_emergency_pct: parse("TIER_DISK_EMERGENCY_PCT", 10),
             tier_emergency_hot_days: parse("TIER_EMERGENCY_HOT_DAYS", 3),
+            tier_default_batch_rows: parse::<i64>("TIER_DEFAULT_BATCH_ROWS", 50_000).max(1_000),
+            tier_default_max_rows: parse::<i64>("TIER_DEFAULT_MAX_ROWS", 1_000_000).max(0),
+            tier_default_interval_hours: parse::<i64>("TIER_DEFAULT_INTERVAL_HOURS", 24).max(0),
             session_retention_days: parse("SESSION_RETENTION_DAYS", 0),
             restore_poll_secs: parse("RESTORE_POLL_SECS", 5),
             restore_lease_secs: parse("RESTORE_LEASE_SECS", 300),
@@ -1471,6 +1494,9 @@ mod tests {
             tier_disk_warn_pct: 15,
             tier_disk_emergency_pct: 10,
             tier_emergency_hot_days: 3,
+            tier_default_batch_rows: 50_000,
+            tier_default_max_rows: 1_000_000,
+            tier_default_interval_hours: 24,
             session_retention_days: 0,
             restore_poll_secs: 5,
             restore_lease_secs: 300,

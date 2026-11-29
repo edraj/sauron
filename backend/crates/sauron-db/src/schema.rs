@@ -613,6 +613,25 @@ diesel::table! {
         consecutive_failures -> Int4,
         last_error -> Nullable<Text>,
         last_error_at -> Nullable<Timestamptz>,
+        default_rows_moved -> Int8,
+        default_last_sweep_at -> Nullable<Timestamptz>,
+        default_caught_up_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
+    tier_default_batches (id) {
+        id -> Uuid,
+        table_name -> Text,
+        app_id -> Uuid,
+        range_start -> Timestamptz,
+        range_end -> Timestamptz,
+        received_cutoff -> Timestamptz,
+        state -> Text,
+        rows_exported -> Nullable<Int8>,
+        rows_deleted -> Nullable<Int8>,
+        created_at -> Timestamptz,
+        finished_at -> Nullable<Timestamptz>,
     }
 }
 
@@ -1197,6 +1216,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     monitor_incidents,
     tiering_state,
     tiering_health,
+    tier_default_batches,
     symbol_blobs,
     symbol_artifacts,
     notification_channels,

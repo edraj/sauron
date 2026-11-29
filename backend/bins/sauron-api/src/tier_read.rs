@@ -33,14 +33,6 @@ impl Tiered {
             Tiered::Transactions => "transactions",
         }
     }
-
-    fn default_partition(self) -> &'static str {
-        match self {
-            Tiered::Errors => "error_events_default",
-            Tiered::Events => "analytics_events_default",
-            Tiered::Transactions => "transactions_default",
-        }
-    }
 }
 
 async fn hot_counts(
@@ -123,64 +115,71 @@ async fn counts_by_day(
     };
     let split = plan_with_restores(layout.watermark, from, to, &layout.restored);
 
-    // PG branch: every hot sub-range (which now includes the restored islands)
-    // plus, for each COLD sub-range, late arrivals sitting in the `_default`
-    // partition — their explicit partition was tiered and dropped, so they are
-    // NOT in Parquet. All on one pooled connection.
+    // Hot branch: every hot sub-range (which now includes the restored
+    // islands), on its own pooled connection.
     let pool = state.pool.clone();
     let hot_ranges = split.hot.clone();
-    let cold_ranges = split.cold.clone();
-    let default_table = kind.default_partition();
-    let pg = async move {
+    let hot = async move {
         let mut c = conn(&pool).await?;
         let mut hot_rows = Vec::new();
         for r in &hot_ranges {
             hot_rows.extend(hot_counts(kind, &mut c, app_id, r.start, r.end).await?);
         }
-        let mut cold_default_rows = Vec::new();
-        for r in &cold_ranges {
-            cold_default_rows.extend(
-                repo::default_partition_counts_by_day(
-                    &mut c,
-                    default_table,
-                    app_id,
-                    r.start,
-                    r.end,
-                )
-                .await?,
-            );
-        }
-        Ok::<_, anyhow::Error>((hot_rows, cold_default_rows))
+        Ok::<_, anyhow::Error>(hot_rows)
     };
 
-    // COLD Parquet branch: DuckDB is blocking → spawn_blocking, runs concurrently.
+    // Cold branch, Parquet half: DuckDB is blocking → spawn_blocking, runs
+    // concurrently with the hot branch.
     let cold_path = state.cfg.tier_cold_path.clone();
-    let cold_ranges2 = split.cold.clone();
+    let cold_ranges = split.cold.clone();
     let cold_parquet = async move {
-        if cold_ranges2.is_empty() {
-            return Ok(Vec::new());
+        if cold_ranges.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
         }
         let glob = cold_partition_glob(&cold_path, table, app_id);
-        tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<DayCount>> {
+        tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<DayCount>, Vec<Uuid>)> {
             let eng = DuckEngine::open()?;
             let mut out = Vec::new();
-            for r in &cold_ranges2 {
-                out = merge_day_counts(out, eng.counts_by_day(&glob, app_id, r.start, r.end)?);
+            let mut late = Vec::new();
+            for r in &cold_ranges {
+                let (days, batches) = eng.counts_by_day_with_late(&glob, app_id, r.start, r.end)?;
+                out = merge_day_counts(out, days);
+                late.extend(batches);
             }
-            Ok(out)
+            late.sort();
+            late.dedup();
+            Ok((out, late))
         })
         .await?
     };
 
-    let (pg_res, parquet_res) = tokio::join!(pg, cold_parquet);
-    let (hot_rows, cold_default_rows) = pg_res?;
-    let parquet_rows = parquet_res?;
+    let (hot_res, parquet_res) = tokio::join!(hot, cold_parquet);
+    let hot_rows = hot_res?;
+    let (parquet_rows, in_parquet) = parquet_res?;
+
+    // Cold branch, Postgres half: late arrivals still sitting in the
+    // `_default` partition for the cold days (their explicit partition was
+    // tiered and dropped). AFTER the Parquet half, not beside it: the tier
+    // worker's DEFAULT-partition sweep moves such rows into Parquet files of
+    // their own, and this count leaves out exactly the batches whose files
+    // the Parquet read counted — see
+    // `sauron_db::tier_default::cold_default_counts`. Run concurrently, either
+    // order could count a batch in flight twice.
+    let cold_default_rows = if split.cold.is_empty() {
+        Vec::new()
+    } else {
+        let mut c = conn(&state.pool).await?;
+        let ranges: Vec<_> = split.cold.iter().map(|r| (r.start, r.end)).collect();
+        sauron_db::tier_default::cold_default_counts(&mut c, table, app_id, &ranges, &in_parquet)
+            .await?
+    };
 
     // The three sets are disjoint by construction: a row is in exactly one of
-    // Parquet (cold sub-ranges only), `_default` (cold sub-ranges only), or an
-    // explicit/hot partition (hot sub-ranges only). Restored rows are counted
-    // once, on the hot side, because `plan_with_restores` removed their range
-    // from the cold side entirely.
+    // Parquet (cold sub-ranges only), `_default` (cold sub-ranges only, minus
+    // the late batches the Parquet read already counted), or an explicit/hot
+    // partition (hot sub-ranges only). Restored rows are counted once, on the
+    // hot side, because `plan_with_restores` removed their range from the
+    // cold side entirely.
     Ok(merge_all(vec![
         to_dc(hot_rows),
         parquet_rows,

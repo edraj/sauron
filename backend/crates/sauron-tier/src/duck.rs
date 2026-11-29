@@ -248,7 +248,7 @@ pub fn split_range(
 /// Beside the table directories rather than inside one, so it matches no
 /// reader's `<cold>/<table>/**` glob, and on the same filesystem as `cold_dir`,
 /// so the commit can be a `rename`.
-fn staging_dir_for(cold_dir: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
+pub(crate) fn staging_dir_for(cold_dir: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
     let (Some(root), Some(table)) = (cold_dir.parent(), cold_dir.file_name()) else {
         anyhow::bail!("cold directory {} has no parent", cold_dir.display());
     };
@@ -263,7 +263,10 @@ fn staging_dir_for(cold_dir: &std::path::Path) -> anyhow::Result<std::path::Path
 ///
 /// If any move fails, the ones already made are removed again and the error is
 /// returned, so a failed commit leaves `cold_dir` as it found it.
-fn commit_staged(stage: &std::path::Path, cold_dir: &std::path::Path) -> anyhow::Result<()> {
+pub(crate) fn commit_staged(
+    stage: &std::path::Path,
+    cold_dir: &std::path::Path,
+) -> anyhow::Result<()> {
     let mut staged: Vec<_> = parquet_files_under(stage).into_iter().collect();
     staged.sort();
     let mut committed: Vec<std::path::PathBuf> = Vec::with_capacity(staged.len());
@@ -433,7 +436,7 @@ impl DuckEngine {
     /// when a glob matches zero files, so read methods guard on this first and
     /// return an empty result instead of failing. `glob()` never errors on an
     /// empty match — it just returns zero rows.
-    fn any_files_match(&self, glob: &str) -> anyhow::Result<bool> {
+    pub(crate) fn any_files_match(&self, glob: &str) -> anyhow::Result<bool> {
         let mut stmt = self.conn.prepare("SELECT count(*) FROM glob(?)")?;
         let n: i64 = stmt.query_row([glob], |r| r.get(0))?;
         Ok(n > 0)
@@ -498,7 +501,7 @@ impl DuckEngine {
     /// Attach the Postgres database at `pg_url` as `pg`, read-only. Re-attaches
     /// if this connection already has one, so a method may call it
     /// unconditionally.
-    fn attach_pg_readonly(&self, pg_url: &str) -> anyhow::Result<()> {
+    pub(crate) fn attach_pg_readonly(&self, pg_url: &str) -> anyhow::Result<()> {
         self.conn
             .execute_batch("INSTALL postgres; LOAD postgres;")?;
         // ATTACH is idempotent-ish within a connection; detach if re-run.

@@ -488,6 +488,9 @@ queue.
 | `TIER_DISK_WARN_PCT` | Free space (percent of the `TIER_COLD_PATH` filesystem) below which every tier cycle logs a low-disk warning. | `15` | tier |
 | `TIER_DISK_EMERGENCY_PCT` | Free space below which a tier cycle runs in emergency mode: rotation age drops to `TIER_EMERGENCY_HOT_DAYS` and the drop lag is skipped. Drops still require every row to be in Parquet. `0` disables it. | `10` | tier |
 | `TIER_EMERGENCY_HOT_DAYS` | Rotation age used in emergency mode, when shorter than the normal one. Never below 1. | `3` | tier |
+| `TIER_DEFAULT_BATCH_ROWS` | Late rows (an `occurred_at` in a day whose partition was already dropped, which Postgres puts in `<table>_default`) are moved to Parquet in batches of at most this many rows, one file per batch, and deleted from Postgres only once read back from that file. Never below 1000. | `50000` | tier |
+| `TIER_DEFAULT_MAX_ROWS` | Most late rows moved per table per tier cycle, so a backlog drains over several cycles instead of holding up the rest of tiering. `0` turns the late-row sweep off. | `1000000` | tier |
+| `TIER_DEFAULT_INTERVAL_HOURS` | How long a table's late-row sweep waits after one that found nothing left to move. | `24` | tier |
 | `DUCKDB_MAX_TEMP_MB` | Cap on how much DuckDB may spill to its temp directory. DuckDB's own default is 90% of free space on that disk; with a cap, an oversized export fails and is retried in one-hour windows instead of filling the disk. | `10240` | tier, api |
 
 ### Search & query planner
