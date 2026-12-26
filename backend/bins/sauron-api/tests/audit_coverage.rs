@@ -146,6 +146,10 @@ const EXEMPT: &[(&str, &str)] = &[
         "read-only analysis; POST only because the query is a body",
     ),
     (
+        "routes::funnels::people",
+        "read-only analysis; POST only because the query is a body",
+    ),
+    (
         "routes::analytics::rollups_refresh",
         "same class as overview_refresh directly below: kicks a recompute of \
       derived rollup aggregates the caller can already read, writes no domain \

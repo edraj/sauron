@@ -194,16 +194,15 @@ export const docs = {
     en: 'Pick a date range — it defaults to the last 30 days.',
     ar: 'اختر نطاقًا زمنيًا — والافتراضي هو آخر 30 يومًا.',
   },
-  'docs.analytics.compute': { en: 'Compute', ar: 'احتساب' },
   'docs.analytics.inPractice': { en: 'In practice', ar: 'عمليًا' },
   'docs.analytics.harderNumbers': { en: 'The harder numbers are computed', ar: 'تُحتسب الأرقام الأصعب' },
   'docs.analytics.funnelsDistinct': {
     en: 'Funnels — distinct people, in order',
     ar: 'مسارات التحويل — أشخاص مميّزون، بالترتيب',
   },
-  'docs.analytics.oneCte': {
-    en: 'One CTE per step; each step is matched',
-    ar: 'تعبير جدولي واحد لكل خطوة؛ وتُطابَق كل خطوة',
+  'docs.analytics.funnelWalk': {
+    en: 'Each person counts once, at the furthest step they reached within the conversion window — 14 days from their first step unless the funnel says otherwise. One event satisfies one step, so a funnel that repeats an event needs it to happen twice.',
+    ar: 'يُحتسب كل شخص مرة واحدة، عند أبعد خطوة بلغها ضمن مهلة التحويل — وهي 14 يومًا من خطوته الأولى ما لم يحدد المسار غير ذلك. والحدث الواحد يلبّي خطوة واحدة، فالمسار الذي يكرر حدثًا يتطلب وقوعه مرتين.',
   },
   'docs.analytics.eachStepMatched': {
     en: "Each step is matched per person and only at-or-after the previous step's time, so order",
@@ -271,12 +270,12 @@ export const docs = {
   },
   'docs.example': { en: 'Example', ar: 'مثال' },
   'docs.analytics.stepOrder.a': {
-    en: "Each step is matched per person and only at-or-after the previous step's time, so order matters — call",
-    ar: 'تُطابَق كل خطوة لكل شخص وعند وقت الخطوة السابقة أو بعده فقط، فالترتيب مهم — استدعِ',
+    en: 'Steps are matched per person, in order and within 14 days unless you change that — call',
+    ar: 'تُطابَق الخطوات لكل شخص بالترتيب وخلال 14 يومًا ما لم تغيّر ذلك — استدعِ',
   },
   'docs.analytics.stepOrder.b': {
-    en: 'so events attribute to the same person. Only event names seen in the selected window appear in the picker.',
-    ar: 'كي تُنسب الأحداث إلى الشخص نفسه. ولا تظهر في المُنتقي إلا أسماء الأحداث المرصودة في النافذة المحددة.',
+    en: 'so events attribute to the same person. The picker lists the event names seen in the last 90 days.',
+    ar: 'كي تُنسب الأحداث إلى الشخص نفسه. ويعرض المُنتقي أسماء الأحداث المرصودة في آخر 90 يومًا.',
   },
   'docs.search.jsonFields.a': {
     en: 'These address JSON rather than a table column. Which ones a page offers depends on the resource: Issues carry',

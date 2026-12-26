@@ -14,6 +14,9 @@ diesel-async.workspace = true
 deadpool.workspace = true
 diesel_migrations.workspace = true
 scoped-futures.workspace = true
+# `TryStreamExt`, for reading a funnel row by row. Already in the tree through
+# diesel-async, which is what returns the stream.
+futures-util = { version = "0.3", default-features = false }
 tokio = { workspace = true }
 serde.workspace = true
 serde_json.workspace = true

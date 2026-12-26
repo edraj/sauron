@@ -953,6 +953,14 @@ async fn main() -> anyhow::Result<()> {
         // --- funnels & journeys ---
         .route("/v1/apps/{app_id}/funnel", post(routes::funnels::compute))
         .route(
+            "/v1/apps/{app_id}/funnel/people",
+            post(routes::funnels::people),
+        )
+        .route(
+            "/v1/apps/{app_id}/funnel/properties",
+            get(routes::funnels::properties),
+        )
+        .route(
             "/v1/apps/{app_id}/funnels",
             get(routes::funnels::list_saved).post(routes::funnels::create_saved),
         )

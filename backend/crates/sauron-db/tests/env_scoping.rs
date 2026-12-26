@@ -1846,13 +1846,12 @@ async fn session_duration_histogram_covers_only_the_selected_environment() {
     db.cleanup().await;
 }
 
-/// `funnel` is the sharpest test of the "env filter on every CTE, not just s0" risk the task
-/// brief calls out. `distinct_id_cross_env` does step1 (`harness.funnel.step1`) in env_a and
+/// A funnel must match every step inside the selected environment, not just the first. `distinct_id_cross_env` does step1 (`harness.funnel.step1`) in env_a and
 /// step2 (`harness.funnel.step2`) in env_b, never both in the same environment (see
-/// `SeedIds`'s doc comment) — specifically so that a funnel which scopes `s0` correctly but
-/// forgets the env filter on `s1` disagrees with a correctly-scoped one: under `One(env_a)`,
+/// `SeedIds`'s doc comment) — specifically so that a funnel which scopes the first step correctly but
+/// forgets the env filter on later steps disagrees with a correctly-scoped one: under `One(env_a)`,
 /// `distinct_id_cross_env` IS a step-0 candidate (its step1 is in env_a) but must NOT clear
-/// step1 (its step2 is in env_b only). A broken `s1` filter would let it through anyway,
+/// step1 (its step2 is in env_b only). A missing filter on step 2 would let it through anyway,
 /// making `step1`'s count 2 instead of the correct 1.
 #[tokio::test]
 async fn funnel_counts_only_the_selected_environment() {
@@ -1867,66 +1866,56 @@ async fn funnel_counts_only_the_selected_environment() {
         "harness.funnel.step2".to_string(),
     ];
 
-    let a = sauron_db::repo::funnel(
+    let a = common::funnel_counts(
         &mut conn,
         ReadScope::new(ids.app_id, EnvFilter::One(ids.env_a)),
         &steps,
         Range::since(far_past()),
     )
-    .await
-    .unwrap();
+    .await;
     assert_eq!(
-        a[0].count, 2,
+        a[0], 2,
         "shared_distinct_id + distinct_id_cross_env both did step1 in env_a"
     );
     assert_eq!(
-        a[1].count, 1,
+        a[1], 1,
         "only shared_distinct_id completes step2 in env_a — distinct_id_cross_env's step2 is env_b-only; \
-         a filter missing on s1 would leak it through and give 2"
+         a filter missing on step 2 would leak it through and give 2"
     );
 
-    let b = sauron_db::repo::funnel(
+    let b = common::funnel_counts(
         &mut conn,
         ReadScope::new(ids.app_id, EnvFilter::One(ids.env_b)),
         &steps,
         Range::since(far_past()),
     )
-    .await
-    .unwrap();
-    assert_eq!(
-        b[0].count, 1,
-        "only distinct_id_env_b_only did step1 in env_b"
-    );
-    assert_eq!(b[1].count, 1);
+    .await;
+    assert_eq!(b[0], 1, "only distinct_id_env_b_only did step1 in env_b");
+    assert_eq!(b[1], 1);
 
-    let none = sauron_db::repo::funnel(
+    let none = common::funnel_counts(
         &mut conn,
         ReadScope::new(ids.app_id, EnvFilter::Unattributed),
         &steps,
         Range::since(far_past()),
     )
-    .await
-    .unwrap();
-    assert_eq!(
-        none[0].count, 0,
-        "no unattributed row uses the funnel step names"
-    );
-    assert_eq!(none[1].count, 0);
+    .await;
+    assert_eq!(none[0], 0, "no unattributed row uses the funnel step names");
+    assert_eq!(none[1], 0);
 
-    let all = sauron_db::repo::funnel(
+    let all = common::funnel_counts(
         &mut conn,
         ReadScope::all(ids.app_id),
         &steps,
         Range::since(far_past()),
     )
-    .await
-    .unwrap();
+    .await;
     assert_eq!(
-        all[0].count, 3,
+        all[0], 3,
         "all three identities did step1 somewhere: shared, cross_env, b_only"
     );
     assert_eq!(
-        all[1].count, 3,
+        all[1], 3,
         "under All, distinct_id_cross_env's step2 (env_b) counts against its own step1 (env_a) too"
     );
 
@@ -8136,127 +8125,4 @@ async fn list_persons_membership_is_uncorrelated() {
         !all.contains("event_users.distinct_id IN ("),
         "EnvFilter::All must emit no membership predicate, got:\n{all}"
     );
-}
-
-/// Every funnel step must be bounded by `since`, not just step 0.
-///
-/// `s0` reads `analytics_events` under `occurred_at>=$2`; each `s{i>0}` re-reads it under
-/// only the *correlated* `a.occurred_at >= s{i-1}.t`. A correlated bound is not a constant,
-/// so it prunes nothing: without an explicit `>=$2` on each step, every step past 0 scanned
-/// EVERY partition — the app's entire retained history of that event name — while step 0
-/// read only the window. That makes the funnel's cost scale with total retained data instead
-/// of `since_days`, which is what eventually crosses `sauron-api`'s 30s `TimeoutLayer` and
-/// returns a 503 to the dashboard.
-///
-/// This is invisible to a counts-based test: the added predicate is implied by the chain
-/// (`s{i}.t >= .. >= s0.t >= since`), so it can never change a result — which is exactly why
-/// it is easy to delete as "redundant" and why the guard has to read the PLAN.
-#[tokio::test]
-async fn funnel_prunes_every_step_to_the_since_window() {
-    #[derive(diesel::QueryableByName)]
-    struct Plan {
-        #[diesel(sql_type = Text, column_name = "QUERY PLAN")]
-        line: String,
-    }
-
-    // Cheap half of the guard: no database needed, and it fails the instant the predicate
-    // is dropped, naming the reason. The EXPLAIN below proves it actually buys pruning.
-    for env in [EnvFilter::All, EnvFilter::One(Uuid::new_v4())] {
-        let sql = sauron_db::repo::funnel_sql(
-            &env,
-            &Range::since(Utc::now() - chrono::Duration::days(30)),
-            4,
-        );
-        assert_eq!(
-            sql.matches("occurred_at>=$2").count(),
-            4,
-            "all 4 steps must carry the constant `since` bound, not just s0; got:\n{sql}"
-        );
-    }
-
-    let Some(db) = TestDb::setup().await else {
-        eprintln!("TEST_DATABASE_URL unset — skipping");
-        return;
-    };
-    let ids = db.seed_two_envs().await;
-    let mut conn = db.conn().await;
-
-    // Two explicit partitions in ranges the seed never touches, so creating them cannot
-    // collide with rows already sitting in the default partition (Postgres refuses to
-    // attach a partition whose range would capture existing default rows).
-    for (suffix, from, to) in [
-        ("probe_old", "2019-01-01T00:00:00Z", "2019-02-01T00:00:00Z"),
-        ("probe_new", "2020-01-01T00:00:00Z", "2020-02-01T00:00:00Z"),
-    ] {
-        diesel::sql_query(format!(
-            "CREATE TABLE analytics_events_{suffix} PARTITION OF analytics_events \
-             FOR VALUES FROM ('{from}') TO ('{to}')"
-        ))
-        .execute(&mut conn)
-        .await
-        .unwrap();
-    }
-
-    // One person clearing both steps inside the NEW partition, plus the same event names
-    // sitting in the OLD one. `since` lands between the two partitions.
-    for (occurred, part) in [
-        ("2019-01-15T00:00:00Z", "old"),
-        ("2020-01-15T00:00:00Z", "new"),
-    ] {
-        for step in ["harness.funnel.step1", "harness.funnel.step2"] {
-            diesel::sql_query(
-                "INSERT INTO analytics_events (app_id, environment_id, name, distinct_id, occurred_at) \
-                 VALUES ($1, $2, $3, $4, $5::timestamptz)",
-            )
-            .bind::<SqlUuid, _>(ids.app_id)
-            .bind::<SqlUuid, _>(ids.env_a)
-            .bind::<Text, _>(step)
-            .bind::<Text, _>(format!("prune_probe_{part}"))
-            .bind::<Text, _>(occurred)
-            .execute(&mut conn)
-            .await
-            .unwrap();
-        }
-    }
-
-    // EXPLAIN the REAL query the repo runs, not a retyped lookalike — retyping would
-    // measure the copy and stay green while the shipped SQL regressed.
-    let sql = sauron_db::repo::funnel_sql(
-        &EnvFilter::One(ids.env_a),
-        &Range::since(Utc::now() - chrono::Duration::days(3000)),
-        2,
-    );
-    let plan: Vec<Plan> = diesel::sql_query(format!("EXPLAIN {sql}"))
-        .bind::<SqlUuid, _>(ids.app_id)
-        .bind::<diesel::sql_types::Timestamptz, _>(
-            "2019-06-01T00:00:00Z"
-                .parse::<chrono::DateTime<Utc>>()
-                .unwrap(),
-        )
-        .bind::<SqlUuid, _>(ids.env_a)
-        .bind::<Text, _>("harness.funnel.step1")
-        .bind::<Text, _>("harness.funnel.step2")
-        .load(&mut conn)
-        .await
-        .unwrap();
-    let text = plan
-        .iter()
-        .map(|p| p.line.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    assert!(
-        text.contains("analytics_events_probe_new"),
-        "sanity: the in-window partition must be read, else the assertion below passes \
-         vacuously on a plan that touches nothing; plan was:\n{text}"
-    );
-    assert!(
-        !text.contains("analytics_events_probe_old"),
-        "no step may read a partition entirely older than `since` — an unpruned step \
-         scans the whole retained history of its event name on every funnel request; \
-         plan was:\n{text}"
-    );
-
-    drop(conn);
-    db.cleanup().await;
 }

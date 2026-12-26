@@ -8,7 +8,7 @@
 %bcond_with prebuilt
 
 Name:           sauron
-Version:        1.10.0
+Version:        1.11.0
 Release:        1%{?dist}
 Summary:        Unified error reporting and product analytics platform
 
@@ -364,6 +364,19 @@ fi
 %{_bindir}/sauron-symcli
 
 %changelog
+* Sat Dec 26 2026 Soheyb Merah <merah.soheyb@gmail.com> - 1.11.0-1
+- Funnels reworked. A step can match any of several events, with its own filter
+  and name. Steps match in order, strictly in order or in any order, within a
+  conversion window. Funnels can leave out people who did an event and break
+  results down by property, tag, release or screen.
+- Results show steps, time to convert and the trend, and list the people behind
+  any number. Steps can be drawn as a funnel, columns or rows.
+- Counting changed, so existing saved funnels can show lower numbers: each step
+  needs its own event, and people have 14 days to convert unless the funnel says
+  otherwise. Archived events are not counted; the page says when that matters.
+- Fixed: the 24h, 7d, 30d and 90d ranges never finished loading.
+- Migration 88 adds the saved funnel options.
+
 * Tue Nov 10 2026 Soheyb Merah <merah.soheyb@gmail.com> - 1.10.0-1
 - MCP server: a read-only endpoint at /v1/mcp lets Claude Code and other MCP
   clients read errors, sessions, releases and performance with the developer's

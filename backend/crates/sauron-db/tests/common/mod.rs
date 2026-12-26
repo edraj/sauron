@@ -75,6 +75,33 @@ pub async fn seed_env(
     .id
 }
 
+/// How many people completed each of `steps` (plain event names, default
+/// rules), through the real funnel engine.
+pub async fn funnel_counts(
+    conn: &mut AsyncPgConnection,
+    scope: sauron_db::scope::ReadScope,
+    steps: &[String],
+    range: sauron_db::scope::Range,
+) -> Vec<i64> {
+    use sauron_db::funnel::{def::FunnelDef, eval, fetch};
+    let def = FunnelDef::new(
+        serde_json::from_value(json!(steps)).expect("steps"),
+        Default::default(),
+    );
+    let ready = fetch::ReadyFunnel::unfiltered(def);
+    let query = fetch::FunnelQuery::new(&ready, &scope, &range).expect("funnel query");
+    let buckets = eval::Buckets {
+        origin_us: range.from.timestamp_micros(),
+        width_us: 86_400_000_000,
+        count: 0,
+    };
+    let mut totals = eval::Totals::new(ready.rules(), None, buckets);
+    fetch::run(conn, query, &mut totals, &mut Default::default())
+        .await
+        .expect("run funnel");
+    totals.counts[..steps.len()].to_vec()
+}
+
 /// One throwaway database per [`TestDb`], created in [`TestDb::setup`] and
 /// dropped in [`TestDb::cleanup`].
 pub struct TestDb {

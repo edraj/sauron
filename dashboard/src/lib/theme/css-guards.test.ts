@@ -251,9 +251,7 @@ describe('css guards', () => {
     const FILL = /background(?:-color)?:/;
     const WHITE_TEXT = /(?<![-\w])color:\s*var\(--primary-contrast\)/;
     /** File → [white-text rule, the rule whose solid fill sits behind it]. */
-    const SOLID_PARENT: Record<string, [string, string]> = {
-      'FunnelChart.svelte': ['.fbar-label', '.fbar'],
-    };
+    const SOLID_PARENT: Record<string, [string, string]> = {};
     const bad: string[] = [];
     for (const [file, src] of Object.entries(svelteSources())) {
       const rules = [...styleText(src).matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => ({

@@ -283,9 +283,13 @@ their tables, because that one also picks the timestamp column.
 
 ## Analyze
 
-- **Funnels** — a funnel builder over your event stream. Define ordered steps and see
-  conversion / drop-off between them. Funnels can be **saved as templates**: name and
-  store a funnel, then search, load, duplicate, or remove saved funnels later.
+- **Funnels** — a funnel builder over your event stream. A step is one event or any of
+  several, with an optional filter. Choose how steps are matched (in order, strictly in
+  order, any order), how long people have to convert, events that rule someone out, and a
+  property to break the result down by. Read it as steps (left to right, top to bottom, or
+  as a funnel that narrows down the page), time to convert or a trend, and click a number
+  for the people behind it. Funnels can be **saved**: name and store one, then search,
+  load, update, duplicate, or remove it later.
 - **Journeys** — a journey/path graph that shows how users move between events and
   screens (branches, common paths).
 - **Retention** — did the people who arrived come back? A cohort grid, a
