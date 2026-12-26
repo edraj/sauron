@@ -1,4 +1,4 @@
--- 0086: saved funnels keep their rules, not just their steps.
+-- 0088: saved funnels keep their rules, not just their steps.
 --
 -- `options` holds the step order, conversion window, exclusions, filter and
 -- breakdown (`sauron_db::funnel::def::FunnelOptions`). `{}` means every

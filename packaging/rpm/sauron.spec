@@ -375,7 +375,7 @@ fi
   needs its own event, and people have 14 days to convert unless the funnel says
   otherwise. Archived events are not counted; the page says when that matters.
 - Fixed: the 24h, 7d, 30d and 90d ranges never finished loading.
-- Migration 86 adds the saved funnel options.
+- Migration 88 adds the saved funnel options.
 
 * Tue Nov 10 2026 Soheyb Merah <merah.soheyb@gmail.com> - 1.10.0-1
 - MCP server: a read-only endpoint at /v1/mcp lets Claude Code and other MCP
