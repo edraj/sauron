@@ -8,6 +8,7 @@ pub mod api_keys;
 pub mod batch;
 pub mod device_env_backfill;
 pub mod filter;
+pub mod funnel;
 pub mod identity_merge;
 pub mod models;
 pub mod org_settings;

@@ -3,6 +3,7 @@
 // Hierarchy: Org → Project (grouping) → App (holds the DSN). Signals live under apps.
 
 import type { ScopeRef } from './scope-tree';
+import type { FunnelOptions, FunnelStepDef } from './funnel';
 
 // ---------------------------------------------------------------------------
 // Auth & user
@@ -887,16 +888,66 @@ export interface IssueStats {
 // Funnels
 // ---------------------------------------------------------------------------
 
+export interface FunnelTimeSummary {
+  people: number;
+  avg_secs: number;
+  median_secs: number;
+  bins: { from_secs: number; to_secs: number; count: number }[];
+}
+
 export interface FunnelStep {
   name: string;
   count: number;
   conv_from_start: number;
   conv_from_prev: number;
+  /** Null on the first step, and when nobody got here. */
+  time_from_prev: FunnelTimeSummary | null;
+}
+
+export interface FunnelTrendPoint {
+  start: string;
+  entered: number;
+  converted: number;
+  /** Some of these people still have time to convert. */
+  incomplete: boolean;
+}
+
+export interface FunnelBreakdownRow {
+  /** Null for people without a value, unless `other`. */
+  value: string | null;
+  other: boolean;
+  /** People per step. */
+  counts: number[];
 }
 
 export interface FunnelResult {
   total_entered: number;
+  /** People an exclusion removed. */
+  excluded: number;
   steps: FunnelStep[];
+  time_to_convert: FunnelTimeSummary | null;
+  trend: { interval: 'hour' | 'day' | 'week'; points: FunnelTrendPoint[] };
+  breakdown: FunnelBreakdownRow[] | null;
+  /** Events before this are archived and were not counted. */
+  archived_before: string | null;
+}
+
+export interface FunnelPeople {
+  /** Everyone, not only the people listed. */
+  total: number;
+  people: {
+    distinct_id: string;
+    properties: Record<string, unknown>;
+    entered_at: string;
+    last_step_at: string;
+    steps_completed: number;
+  }[];
+}
+
+export interface FunnelProperties {
+  event: string[];
+  person: string[];
+  tag: string[];
 }
 
 export interface SavedFunnel {
@@ -904,7 +955,9 @@ export interface SavedFunnel {
   app_id: string;
   name: string;
   description?: string | null;
-  steps: string[];
+  /** Plain event names on funnels saved before steps had options. */
+  steps: (string | FunnelStepDef)[];
+  options: Partial<FunnelOptions>;
   created_by_name?: string | null;
   created_at: string;
   updated_at: string;

@@ -4750,3 +4750,319 @@ async fn timeline_sections_apply_the_gates_of_their_composite_routes() {
 
     srv.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// Funnels
+// ---------------------------------------------------------------------------
+
+/// Ask for a funnel answer until it is computed, sending the SAME body each
+/// time. That is what the page does, and what a relative window must survive:
+/// its cache key once moved with the clock and this never came back.
+async fn poll_funnel(
+    srv: &TestServer,
+    path: &str,
+    token: &str,
+    body: &serde_json::Value,
+) -> serde_json::Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut last = String::new();
+    while std::time::Instant::now() < deadline {
+        let res = srv.post(path, token, body.clone()).await;
+        let status = res.status().as_u16();
+        last = res.text().await.unwrap_or_default();
+        assert_eq!(status, 200, "POST {path}: {last}");
+        let v: serde_json::Value = serde_json::from_str(&last).expect("envelope");
+        assert!(v["error"].is_null(), "POST {path}: {last}");
+        if !v["data"].is_null() {
+            return v["data"].clone();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("POST {path}: still computing after 20s; last: {last}");
+}
+
+#[tokio::test]
+async fn a_funnel_is_computed_scoped_and_explained() {
+    let Some(mut srv) = TestServer::start().await else {
+        return;
+    };
+    let f = srv.seed_env_scoped_fixture().await;
+    let app = f.app_id;
+    {
+        let mut conn = srv.conn().await;
+        let now = Utc::now();
+        for (who, env, name, ago, plan) in [
+            ("fun-ann", f.granted_env, "fx.open", 60, "pro"),
+            ("fun-ann", f.granted_env, "fx.buy", 50, "pro"),
+            ("fun-bob", f.granted_env, "fx.open", 40, "free"),
+            ("fun-cat", f.other_env, "fx.open", 30, "pro"),
+            ("fun-cat", f.other_env, "fx.buy", 20, "pro"),
+        ] {
+            repo::insert_analytics_event(
+                &mut conn,
+                NewAnalyticsEvent {
+                    id: Uuid::new_v4(),
+                    app_id: app,
+                    environment_id: Some(env),
+                    name: name.to_string(),
+                    distinct_id: who.to_string(),
+                    properties: json!({ "plan": plan }),
+                    context: json!({}),
+                    session_id: None,
+                    release: None,
+                    ip_address: None,
+                    occurred_at: now - chrono::Duration::minutes(ago),
+                    device_key: None,
+                    screen: None,
+                    workflow_id: None,
+                    workflow_name: None,
+                    tags: json!({}),
+                    contexts: json!({}),
+                    extra: json!({}),
+                },
+            )
+            .await
+            .expect("insert funnel event");
+        }
+    }
+    let path = format!("/v1/apps/{app}/funnel");
+    let funnel = json!({
+        "steps": ["fx.open", { "events": ["fx.buy", "fx.other"], "label": "Bought" }],
+        "options": { "breakdown": { "kind": "event_property", "key": "plan" } },
+        "since_days": 7
+    });
+
+    // --- everything ---------------------------------------------------------
+    let all = poll_funnel(&srv, &path, &f.owner_token, &funnel).await;
+    let counts = |v: &serde_json::Value| -> Vec<i64> {
+        let steps = v["steps"].as_array().expect("steps");
+        steps.iter().map(|s| s["count"].as_i64().unwrap()).collect()
+    };
+    assert_eq!(counts(&all), [3, 2]);
+    assert_eq!(all["steps"][1]["name"], "Bought");
+    assert_eq!(all["time_to_convert"]["median_secs"], 600.0);
+    let trend = all["trend"]["points"].as_array().expect("trend");
+    let sum = |k: &str| trend.iter().map(|p| p[k].as_i64().unwrap()).sum::<i64>();
+    assert_eq!((sum("entered"), sum("converted")), (3, 2));
+    assert_eq!(
+        all["breakdown"],
+        json!([
+            { "value": "pro", "other": false, "counts": [2, 2] },
+            { "value": "free", "other": false, "counts": [1, 0] }
+        ])
+    );
+    assert!(all["archived_before"].is_null());
+
+    // --- one environment, by grant and by request -----------------------------
+    let scoped = with_environment_id(&path, &f.granted_env.to_string());
+    for token in [&f.owner_token, &f.member_token] {
+        let one = poll_funnel(&srv, &scoped, token, &funnel).await;
+        assert_eq!(counts(&one), [2, 1]);
+    }
+    let elsewhere = with_environment_id(&path, &f.other_env.to_string());
+    for (p, body) in [
+        (&elsewhere, funnel.clone()),
+        (
+            &elsewhere.replace("/funnel?", "/funnel/people?"),
+            json!({ "funnel": funnel, "step": 0, "outcome": "converted" }),
+        ),
+    ] {
+        assert_eq!(srv.post_status(p, &f.member_token, body).await, 403, "{p}");
+    }
+
+    // --- the people behind a bar ----------------------------------------------
+    let people_path = format!("/v1/apps/{app}/funnel/people");
+    let people = async |extra: serde_json::Value| {
+        let mut body = json!({ "funnel": funnel });
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        let v = poll_funnel(&srv, &people_path, &f.owner_token, &body).await;
+        let ids: Vec<String> = v["people"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["distinct_id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(v["total"].as_i64(), Some(ids.len() as i64));
+        ids
+    };
+    assert_eq!(
+        people(json!({ "step": 1, "outcome": "converted" })).await,
+        ["fun-cat", "fun-ann"],
+        "newest entrant first"
+    );
+    assert_eq!(
+        people(json!({ "step": 1, "outcome": "dropped" })).await,
+        ["fun-bob"]
+    );
+    assert_eq!(
+        people(json!({ "step": 0, "outcome": "converted", "segment": { "value": "free" } })).await,
+        ["fun-bob"]
+    );
+    assert!(
+        people(json!({ "step": 0, "outcome": "converted", "segment": { "value": null } }))
+            .await
+            .is_empty()
+    );
+
+    // --- property names, inside the environment only ----------------------------
+    let keys = srv
+        .get_json(&format!("/v1/apps/{app}/funnel/properties"), &f.owner_token)
+        .await;
+    assert!(keys["event"].as_array().unwrap().contains(&json!("plan")));
+
+    // --- a bad request says what is wrong, before anything runs -----------------
+    for (body, needle) in [
+        (json!({ "steps": ["fx.open"] }), "at least 2 steps"),
+        (
+            json!({ "steps": ["fx.open", { "events": ["fx.buy"], "filter": "level:fatal" }] }),
+            "level",
+        ),
+        (
+            json!({ "steps": ["a", "b"], "options": { "window": { "value": 0, "unit": "day" } } }),
+            "conversion window",
+        ),
+    ] {
+        let res = srv.post(&path, &f.owner_token, body.clone()).await;
+        let (status, text) = (res.status().as_u16(), res.text().await.unwrap());
+        assert_eq!(status, 400, "{body}: {text}");
+        assert!(text.contains(needle), "{body}: {text}");
+    }
+
+    srv.shutdown().await;
+}
+
+/// An environment NAME in a filter answers "does it exist", which is
+/// `env:read`'s to give. Every place a funnel takes a filter has to refuse it.
+#[tokio::test]
+async fn a_funnel_filter_cannot_probe_environment_names() {
+    let Some(mut srv) = TestServer::start().await else {
+        return;
+    };
+    let f = srv.seed_env_scoped_fixture().await;
+    {
+        // Take env:read away from the owner's role; event:read stays.
+        let mut conn = srv.conn().await;
+        diesel_async::RunQueryDsl::execute(
+            diesel::sql_query(
+                "UPDATE roles SET permissions = permissions - 'env:read' \
+                 WHERE name = 'env-scoping owner role'",
+            ),
+            &mut conn,
+        )
+        .await
+        .expect("narrow the role");
+    }
+    let path = format!("/v1/apps/{}/funnel", f.app_id);
+    let probe = "environment:production";
+    for body in [
+        json!({ "steps": ["a", "b"], "options": { "filter": probe } }),
+        json!({ "steps": ["a", { "events": ["b"], "filter": probe }] }),
+    ] {
+        assert_eq!(
+            srv.post_status(&path, &f.owner_token, body.clone()).await,
+            403,
+            "{body}"
+        );
+        let people = json!({ "funnel": body, "step": 0, "outcome": "converted" });
+        assert_eq!(
+            srv.post_status(&format!("{path}/people"), &f.owner_token, people)
+                .await,
+            403
+        );
+    }
+    assert_eq!(
+        srv.post_status(&path, &f.owner_token, json!({ "steps": ["a", "b"] }))
+            .await,
+        200,
+        "or the refusals above prove nothing"
+    );
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_saved_funnel_keeps_its_rules() {
+    let Some(mut srv) = TestServer::start().await else {
+        return;
+    };
+    let f = srv.seed_env_scoped_fixture().await;
+    let t = &f.org_owner_token;
+    let path = format!("/v1/apps/{}/funnels", f.app_id);
+    let steps =
+        json!(["a", { "events": ["b", "c"], "filter": "properties.plan:pro", "label": "Paid" }]);
+    let options = json!({
+        "order": "strict",
+        "window": { "value": 3, "unit": "hour" },
+        "exclusions": [{ "event": "x", "from": 0, "to": 1 }]
+    });
+    let res = srv
+        .post(
+            &path,
+            t,
+            json!({ "name": "Rules", "steps": steps, "options": options }),
+        )
+        .await;
+    assert_eq!(res.status().as_u16(), 200);
+    // A row from before funnels had options: bare names, no options given.
+    {
+        let mut conn = srv.conn().await;
+        diesel_async::RunQueryDsl::execute(
+            diesel::sql_query(
+                "INSERT INTO saved_funnels (app_id, name, steps) VALUES ($1, 'Old', '[\"a\", \"b\"]')",
+            )
+            .bind::<diesel::sql_types::Uuid, _>(f.app_id),
+            &mut conn,
+        )
+        .await
+        .expect("insert old funnel");
+    }
+    let list = srv.get_json(&path, t).await;
+    let find = |name: &str| {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("{name} missing: {list}"))
+    };
+    let rules = find("Rules");
+    assert_eq!(rules["steps"], steps);
+    assert_eq!(rules["options"], options);
+    let old = find("Old");
+    assert_eq!(old["steps"], json!(["a", "b"]));
+    assert_eq!(old["options"], json!({}));
+
+    // A client from before funnels had rules sends none: they stay as they are,
+    // and still have to fit the steps it sends.
+    let one = format!("{path}/{}", rules["id"].as_str().unwrap());
+    let renamed = json!({ "name": "Renamed", "steps": ["a", "b"] });
+    assert_eq!(srv.patch_status(&one, t, renamed).await, 200);
+    let list = srv.get_json(&path, t).await;
+    let kept = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "Renamed")
+        .unwrap();
+    assert_eq!(kept["options"], options);
+    let gone = format!("{path}/{}", Uuid::nil());
+    let missing = json!({ "name": "Gone", "steps": ["a", "b"] });
+    assert_eq!(srv.patch_status(&gone, t, missing).await, 404);
+
+    // Sending rules replaces them, and nothing unrunnable is accepted.
+    let body = json!({ "name": "Rules", "steps": ["a", "b"], "options": { "order": "any" } });
+    assert_eq!(srv.patch_status(&one, t, body).await, 200);
+    let list = srv.get_json(&path, t).await;
+    let now = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "Rules")
+        .unwrap();
+    assert_eq!(now["options"]["order"], "any");
+    let bad = json!({ "name": "Bad", "steps": ["a"] });
+    assert_eq!(srv.post_status(&path, t, bad).await, 400);
+
+    srv.shutdown().await;
+}

@@ -391,6 +391,7 @@ export const FORCEABLE_URLS: readonly RegExp[] = [
   /^\/v1\/apps\/[^/]+\/analytics\/active-users$/,
   /^\/v1\/projects\/[^/]+\/active-users$/,
   /^\/v1\/apps\/[^/]+\/funnel$/,
+  /^\/v1\/apps\/[^/]+\/funnel\/people$/,
   /^\/v1\/admin\/storage$/,
 ];
 

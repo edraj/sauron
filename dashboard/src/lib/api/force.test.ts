@@ -16,6 +16,7 @@ describe('isForceableUrl', () => {
     // POST only because its query is a body. A method-based rule would skip
     // the most expensive cached endpoint in the app.
     expect(isForceableUrl('/v1/apps/abc/funnel')).toBe(true);
+    expect(isForceableUrl('/v1/apps/abc/funnel/people')).toBe(true);
   });
 
   it('ignores a query string already on the url', () => {
@@ -36,6 +37,7 @@ describe('isForceableUrl', () => {
     expect(isForceableUrl('/v1/apps/abc/overview')).toBe(false);
     expect(isForceableUrl('/v1/apps/abc/overview/stream')).toBe(false);
     expect(isForceableUrl('/v1/apps/abc/overview/refresh')).toBe(false);
+    expect(isForceableUrl('/v1/apps/abc/funnel/properties')).toBe(false);
     expect(isForceableUrl('/v1/apps/abc/funnels')).toBe(false);
     expect(isForceableUrl('/v1/apps/abc/funnels/f1')).toBe(false);
   });

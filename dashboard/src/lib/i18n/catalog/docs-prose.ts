@@ -35,8 +35,8 @@ export const docsProse = {
   'dp.funnels.eventNames': { en: 'event names', ar: 'أسماء الأحداث' },
   'dp.funnels.addStages': { en: 'and add your stage events', ar: 'وأضف أحداث مراحلك' },
   'dp.funnels.seeConversion': {
-    en: 'to see overall conversion and step-by-step drop-off.',
-    ar: 'لعرض التحويل الإجمالي والتسرّب خطوةً بخطوة.',
+    en: 'Read conversion and drop-off as you edit, or switch to the time people took and the trend. Click a number to see the people behind it.',
+    ar: 'اقرأ التحويل والتسرّب أثناء التعديل، أو انتقل إلى الزمن المستغرق والاتجاه. انقر رقمًا لعرض الأشخاص خلفه.',
   },
 
   // --- search & query language --------------------------------------------
@@ -114,11 +114,6 @@ export const docsProse = {
   'dp.analytics.inSql': {
     en: ', in SQL — no pre-aggregation service.',
     ar: '، داخل SQL — دون خدمة تجميع مسبق.',
-  },
-  'dp.analytics.perPerson': { en: 'per person', ar: 'لكل شخص' },
-  'dp.analytics.atOrAfter': {
-    en: 'and only at-or-after the previous step’s time. A step’s count is the distinct people who reached it; conversion and drop-off come from the counts.',
-    ar: 'وعند وقت الخطوة السابقة أو بعده فقط. وعدد الخطوة هو الأشخاص المميزون الذين بلغوها؛ ويُشتق التحويل والتسرّب من هذه الأعداد.',
   },
   'dp.analytics.dauWauMau': {
     en: 'are rolling 1/7/30-day distinct actives; stickiness is DAU ÷ MAU.',

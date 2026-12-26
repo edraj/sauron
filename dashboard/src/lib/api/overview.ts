@@ -86,6 +86,11 @@ export interface ViewEnvelope<T> {
    * yesterday's numbers, and the refresh is currently broken".
    */
   error?: string;
+  /**
+   * This read started a recompute. Set beside `state: 'fresh'` by a forced
+   * refresh, where `data` is still the old answer.
+   */
+  recomputing?: boolean;
 }
 
 export interface OverviewTotalsSection {

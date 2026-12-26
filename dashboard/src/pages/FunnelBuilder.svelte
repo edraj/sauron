@@ -1,14 +1,14 @@
 <script lang="ts">
-  import { t } from '../lib/i18n';
-  import { formatNumber } from '../lib/i18n';
-  import { untrack } from 'svelte';
+  import { formatNumber, t, tn } from '../lib/i18n';
+  import { onDestroy, untrack } from 'svelte';
   import Card from '../lib/components/ui/Card.svelte';
   import Button from '../lib/components/ui/Button.svelte';
   import Skeleton from '../lib/components/ui/Skeleton.svelte';
   import Spinner from '../lib/components/ui/Spinner.svelte';
   import EmptyState from '../lib/components/ui/EmptyState.svelte';
   import ErrorState from '../lib/components/ui/ErrorState.svelte';
-  import Select from '../lib/components/ui/Select.svelte';
+  import InlineNotice from '../lib/components/ui/InlineNotice.svelte';
+  import SegmentedControl from '../lib/components/ui/SegmentedControl.svelte';
   import PageHeader from '../lib/components/layout/PageHeader.svelte';
   import StatTiles from '../lib/components/StatTiles.svelte';
   import StatTile from '../lib/components/StatTile.svelte';
@@ -20,58 +20,263 @@
   import SearchInput from '../lib/components/SearchInput.svelte';
   import DateRange from '../lib/components/DateRange.svelte';
   import { rangeStore } from '../lib/stores/range.svelte';
-  import { type DateRangeValue } from '../lib/models/date-range';
+  import { rangeKey, type DateRangeValue } from '../lib/models/date-range';
   import RefreshButton from '../lib/components/ui/RefreshButton.svelte';
   import { pageRefresher } from '../lib/stores/page-refresh.svelte';
-  import FunnelChart from '../lib/components/FunnelChart.svelte';
+  import FunnelChart, { type FunnelLayout, type FunnelSeries } from '../lib/components/FunnelChart.svelte';
+  import FunnelEditor from '../lib/components/funnel/FunnelEditor.svelte';
+  import FunnelPeopleModal from '../lib/components/funnel/FunnelPeopleModal.svelte';
+  import FunnelTable from '../lib/components/funnel/FunnelTable.svelte';
+  import FunnelTimes from '../lib/components/funnel/FunnelTimes.svelte';
+  import FunnelTrend from '../lib/components/funnel/FunnelTrend.svelte';
   import { sessionStore } from '../lib/stores/session.svelte';
   import { CachedView } from '../lib/stores/cached-view.svelte';
-  import { envelopeStatus } from '../lib/models/freshness';
+  import { PolledView } from '../lib/stores/polled-view.svelte';
+  import { currentRoute } from '../lib/stores/current-route';
+  import { refreshRegistry } from '../lib/stores/refresh-registry';
   import { viewKey } from '../lib/stores/view-cache';
+  import { loadErrorText } from '../lib/models/load-error';
   import { lockedBy } from '../lib/models/page-access';
   import { lockTip } from '../lib/actions/lock-tip';
   import { toastStore } from '../lib/stores/toast.svelte';
   import { topEvents } from '../lib/api/events';
   import {
     computeFunnel,
+    deleteFunnel,
+    funnelProperties,
     listSavedFunnels,
     saveFunnel,
     updateFunnel,
-    deleteFunnel,
+    type FunnelPeopleQuestion,
+    type FunnelQuestion,
   } from '../lib/api/funnels';
   import { errorMessage } from '../lib/api/client';
-  import { formatPercent } from '../lib/utils/format';
-  import type { TopEvent, FunnelResult, SavedFunnel } from '../lib/models';
+  import {
+    definitionKey,
+    fromStored,
+    problem,
+    savedKey,
+    stepName,
+    toRequest,
+    type FunnelDefinition,
+  } from '../lib/models/funnel';
+  import { formatDateTime, formatPercent, formatSpan } from '../lib/utils/format';
+  import type {
+    FunnelBreakdownRow,
+    FunnelProperties,
+    FunnelResult,
+    SavedFunnel,
+    TopEvent,
+  } from '../lib/models';
 
   // The shared selection, falling back to this page's own 30 days.
   let range = $state<DateRangeValue>(rangeStore.effective(30));
 
-  /**
-   * Only the CATALOGUE is cached, not the builder.
-   *
-   * `loadEvents` seeds mutable state the user then edits — `steps`, `picked`,
-   * `result`. Caching those would either clobber an edited funnel on return or
-   * leave the builder empty on a hit, so the seeding below stays imperative
-   * and runs after `load` resolves, which it does for a cache hit and a fetch
-   * alike. What is cached is the pure server read: a 90-day top-events list.
-   */
+  // -------------------------------------------------------------------------
+  // What there is to choose from
+  // -------------------------------------------------------------------------
+
   const catalogView = new CachedView<TopEvent[]>();
-  const available = $derived(catalogView.data ?? []);
-  let steps = $state<string[]>([]);
-  let picked = $state('');
-  let result = $state<FunnelResult | null>(null);
+  const propertiesView = new CachedView<FunnelProperties>();
+  const events = $derived((catalogView.data ?? []).map((e) => e.name));
+  const properties = $derived(propertiesView.data ?? { event: [], person: [], tag: [] });
 
-  const loadingEvents = $derived(catalogView.loading);
-  let computing = $state(false);
-  let error = $state<string | null>(null);
-  // The caught failure itself, so ErrorState can say what happened in words
-  // (a `query_timeout` 503 is "took too long"); `error` stays the message.
-  let computeFailure = $state<unknown>(null);
-  let refreshing = $state(false);
+  // -------------------------------------------------------------------------
+  // The funnel being edited, and its answer
+  // -------------------------------------------------------------------------
 
-  let saved = $state<SavedFunnel[]>([]);
+  let def = $state.raw<FunnelDefinition>(fromStored([], {}));
+  /** Counts the times `def` was replaced rather than edited: the search boxes
+   *  in the editor hold typed text, and have to start over with it. */
+  let replaced = $state(0);
+
+  function replaceDef(next: FunnelDefinition) {
+    def = next;
+    replaced++;
+  }
+
+  const view = new PolledView<FunnelResult, FunnelQuestion>();
+  onDestroy(() => view.cancel());
+
+  const issue = $derived(problem(def));
+
+  function ask(): Promise<void> {
+    const aid = sessionStore.currentAppId;
+    if (!aid || problem(def)) return Promise.resolve();
+    refreshRegistry.register(section, currentRoute());
+    return view.ask({ definition: def, win: range }, (q) => computeFunnel(aid, q));
+  }
+
+  /** How the top bar's Refresh reaches the results. They follow their own
+   *  recompute, so there is nothing for that button to wait for. */
+  const section = { reload: ask, pending: false, lastKey: null };
+
+  /** The question on the form, as a value that only moves when the numbers would. */
+  const asking = $derived(
+    issue ? null : `${sessionStore.currentEnvId ?? ''} ${rangeKey(range)} ${definitionKey(def)}`,
+  );
+
+  // Compute as the funnel is edited, once the edits pause. This tracks
+  // `currentEnvId` rather than `scopeKey` because an app switch is not an edit:
+  // the effect below empties the form first, which leaves nothing to ask until
+  // the new app's events are in.
+  $effect(() => {
+    if (asking === null) {
+      untrack(() => view.cancel());
+      return;
+    }
+    const pause = untrack(() => (view.data ? 400 : 0));
+    const id = setTimeout(() => void ask(), pause);
+    return () => clearTimeout(id);
+  });
+
+  // -------------------------------------------------------------------------
+  // Loading
+  // -------------------------------------------------------------------------
+
+  let saved = $state.raw<SavedFunnel[]>([]);
   let loadedId = $state<string | null>(null);
-  // funnels.rs:204,232,257 authorize at the app.
+  const loaded = $derived(saved.find((f) => f.id === loadedId) ?? null);
+  const edited = $derived(
+    !!loaded && savedKey(def) !== savedKey(fromStored(loaded.steps, loaded.options)),
+  );
+
+  async function loadSaved(aid: string) {
+    try {
+      const list = await listSavedFunnels(aid);
+      if (aid === sessionStore.currentAppId) saved = list;
+    } catch {
+      // The list on screen is still the best there is. Emptying it would also
+      // detach the open funnel, and Update would save a second copy.
+      if (aid === sessionStore.currentAppId) toastStore.error(t('funnels.error.saved'));
+    }
+  }
+
+  async function loadChoices(aid: string, force = false) {
+    const scope = sessionStore.scopeKey;
+    // A fixed 90 days, NOT the picker's window: this is the catalogue of names
+    // to build a funnel from, and narrowing it to the reporting window would
+    // hide steps the user wants to measure.
+    const catalogue = catalogView.load(
+      viewKey('funnel.catalogue', aid, scope),
+      () => topEvents(aid, { since_days: '90', limit: 200 }),
+      force,
+    );
+    // Suggestions only: the breakdown takes a typed name when this fails.
+    void propertiesView.load(
+      viewKey('funnel.properties', aid, scope),
+      () => funnelProperties(aid),
+      force,
+    );
+    await catalogue;
+    if (scope !== sessionStore.scopeKey || def.steps.length > 0 || events.length < 2) return;
+    // Something to look at on arrival: the three most common events.
+    replaceDef(fromStored(events.slice(0, 3), {}));
+  }
+
+  let shownFor: string | null = null;
+  $effect(() => {
+    const aid = sessionStore.currentAppId;
+    // The interceptor supplies the environment; reading the key is what makes
+    // this run again when it changes.
+    sessionStore.scopeKey;
+    if (!aid) return;
+    untrack(() => {
+      // Another environment is the same funnel with other numbers. Another app
+      // has other events, so its funnel starts over.
+      view.reset();
+      people = null;
+      if (aid !== shownFor) {
+        shownFor = aid;
+        loadedId = null;
+        saved = [];
+        replaceDef(fromStored([], {}));
+        void loadSaved(aid);
+      }
+      void loadChoices(aid);
+    });
+  });
+
+  async function refresh() {
+    const aid = sessionStore.currentAppId;
+    if (aid) await Promise.all([loadChoices(aid, true), loadSaved(aid), ask()]);
+  }
+  /** Also what Retry runs: only a forced request gets past the minute in which
+   *  the server repeats a failure instead of trying again. */
+  const refresher = pageRefresher(refresh);
+
+  // -------------------------------------------------------------------------
+  // Results
+  // -------------------------------------------------------------------------
+
+  type Tab = 'steps' | 'time' | 'trend';
+  let tab = $state<Tab>('steps');
+  let layout = $state<FunnelLayout>('taper');
+  let basis = $state<'overall' | 'previous'>('overall');
+
+  const result = $derived(view.data);
+  /** The funnel the numbers on screen belong to, which the form can be ahead of. */
+  const shown = $derived(
+    view.answers && definitionKey(view.answers.definition) !== definitionKey(def)
+      ? view.answers.definition
+      : def,
+  );
+  /** An answer can also be out of date without the funnel having changed. */
+  const behind = $derived(
+    !!view.answers && (shown !== def || rangeKey(view.answers.win) !== rangeKey(range)),
+  );
+  const names = $derived(toRequest(shown).steps.map(stepName));
+
+  /** Five colours, so five values. The table lists every one. */
+  const COLORS = ['--chart-1', '--chart-2', '--chart-3', '--chart-4', '--chart-5'];
+  const rowLabel = (row: FunnelBreakdownRow) =>
+    row.other ? t('funnels.breakdown.other') : (row.value ?? t('funnels.breakdown.noValue'));
+  const charted = $derived(
+    (result?.breakdown ?? [])
+      .map((row, at) => ({ row, at }))
+      .filter(({ row }) => !row.other)
+      .slice(0, COLORS.length),
+  );
+  const colorOf = (at: number): string | null => {
+    const k = charted.findIndex((c) => c.at === at);
+    return k === -1 ? null : `var(${COLORS[k]})`;
+  };
+  const series = $derived.by((): FunnelSeries[] => {
+    if (!result) return [];
+    if (charted.length === 0) {
+      return [{ name: null, color: 'var(--chart-1)', counts: result.steps.map((s) => s.count) }];
+    }
+    return charted.map(({ row, at }) => ({
+      name: rowLabel(row),
+      color: colorOf(at)!,
+      counts: row.counts,
+    }));
+  });
+
+  let people = $state.raw<{ question: FunnelPeopleQuestion; title: string } | null>(null);
+  function openPeople(
+    step: number,
+    outcome: 'converted' | 'dropped',
+    row?: FunnelBreakdownRow,
+  ) {
+    if (!view.answers) return;
+    const title =
+      outcome === 'converted'
+        ? t('funnels.people.converted', { step: names[step] })
+        : t('funnels.people.dropped', { from: names[step - 1], to: names[step] });
+    people = {
+      // The question that was answered, not the form: the count that was
+      // clicked came from it.
+      question: { ...view.answers, step, outcome, segment: row && { value: row.value } },
+      title: row ? `${title} · ${rowLabel(row)}` : title,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Saved funnels
+  // -------------------------------------------------------------------------
+
+  // The routes authorize at the app.
   const writeLock = $derived(
     lockedBy('funnel:write', { app: sessionStore.currentAppId, level: 'app' }),
   );
@@ -88,7 +293,6 @@
   let pendingDelete = $state<SavedFunnel | null>(null);
   let deleting = $state(false);
 
-  // Saved-funnel search
   let funnelSearch = $state('');
   const filteredFunnels = $derived.by(() => {
     const q = funnelSearch.trim().toLowerCase();
@@ -96,16 +300,7 @@
     return saved.filter((f) => f.name.toLowerCase().includes(q));
   });
 
-  async function loadSaved(aid: string) {
-    try {
-      saved = await listSavedFunnels(aid);
-    } catch {
-      saved = [];
-    }
-  }
-
   function openSaveDialog() {
-    if (steps.length < 2) return;
     dialogMode = 'create';
     dialogName = '';
     dialogDesc = '';
@@ -113,11 +308,9 @@
   }
 
   function openUpdateDialog() {
-    if (!loadedId || steps.length < 2) return;
-    const current = saved.find((f) => f.id === loadedId);
     dialogMode = 'edit';
-    dialogName = current?.name ?? '';
-    dialogDesc = current?.description ?? '';
+    dialogName = loaded?.name ?? '';
+    dialogDesc = loaded?.description ?? '';
     showDetailsDialog = true;
   }
 
@@ -128,12 +321,12 @@
   async function submitDialog() {
     const aid = sessionStore.currentAppId;
     const name = dialogName.trim();
-    if (!aid || !name || steps.length < 2) return;
+    if (!aid || !name || issue) return;
     savingDialog = true;
     const body = {
       name,
       description: dialogDesc.trim() || undefined,
-      steps: [...steps],
+      ...toRequest(def),
     };
     try {
       if (dialogMode === 'edit' && loadedId) {
@@ -154,10 +347,8 @@
   }
 
   function loadFunnel(f: SavedFunnel) {
-    steps = [...f.steps];
+    replaceDef(fromStored(f.steps, f.options));
     loadedId = f.id;
-    const aid = sessionStore.currentAppId;
-    if (aid) void compute(aid, range);
   }
 
   async function duplicateFunnel(f: SavedFunnel) {
@@ -167,7 +358,7 @@
       await saveFunnel(aid, {
         name: t('funnels.copyOf', { name: f.name }),
         description: f.description ?? undefined,
-        steps: [...f.steps],
+        ...toRequest(fromStored(f.steps, f.options)),
       });
       await loadSaved(aid);
       toastStore.success(t('funnels.toast.duplicated'));
@@ -204,168 +395,11 @@
       deleting = false;
     }
   }
-
-  /**
-   * Compute the funnel, polling while the server does.
-   *
-   * The aggregate moved off the request path — a three-step funnel measured
-   * 12.97 s on a 34M-event window, and each step is another pass — so a cold
-   * request answers `computing` and the counts follow. `pending` holds the
-   * inputs so the poll re-asks for exactly the funnel being waited on, never
-   * whatever the builder has been edited to since.
-   */
-  let pending = $state<{ aid: string; win: DateRangeValue; steps: string[] } | null>(null);
-
-  async function compute(aid: string, win: DateRangeValue) {
-    if (steps.length < 2) return;
-    const wanted = [...steps];
-    computeFailure = null;
-    computing = true;
-    error = null;
-    try {
-      const envelope = await computeFunnel(aid, wanted, win);
-      const status = envelopeStatus({
-        state: envelope.state,
-        error: envelope.error,
-        hasData: envelope.data !== null,
-      });
-      if (status.error) {
-        computeFailure = null;
-        error = status.error;
-        result = null;
-        pending = null;
-      } else if (envelope.data) {
-        result = envelope.data;
-        pending = null;
-      } else {
-        // Still computing: keep the previous counts off screen and ask again.
-        result = null;
-        pending = { aid, win, steps: wanted };
-        return; // `computing` stays true — the work is not finished
-      }
-    } catch (err) {
-      error = errorMessage(err);
-      computeFailure = err;
-      result = null;
-      pending = null;
-    }
-    computing = false;
-  }
-
-  $effect(() => {
-    const p = pending;
-    if (!p) return;
-    const id = setTimeout(() => void compute(p.aid, p.win), 1500);
-    return () => clearTimeout(id);
-  });
-
-  async function loadEvents(aid: string) {
-    error = null;
-    steps = [];
-    result = null;
-    // A fixed 90 days, NOT the picker's window: this list is the CATALOGUE
-    // of event names to build a funnel from, and narrowing it to the
-    // reporting window would hide steps the user wants to measure.
-    await catalogView.load(
-      viewKey('funnel.catalogue', aid, sessionStore.scopeKey),
-      () => topEvents(aid, { since_days: '90', limit: 50 }),
-    );
-    if (catalogView.error) {
-      error = catalogView.error;
-      return;
-    }
-    picked = available[0]?.name ?? '';
-    if (available.length >= 2) {
-      // Prefill the first 3 (or 2) events and compute so the page isn't empty.
-      const n = Math.min(3, available.length);
-      steps = available.slice(0, n).map((e) => e.name);
-      void compute(aid, range);
-    }
-  }
-
-  // Load available events whenever the current app or environment changes.
-  $effect(() => {
-    const aid = sessionStore.currentAppId;
-    // Touch scopeKey so the effect re-runs when the environment changes; the
-    // interceptor supplies the value, but nothing would refetch without this.
-    // (loadSaved calls listSavedFunnels, which is never environment-scoped —
-    // saved funnel definitions are app-wide — but loadEvents's topEvents call
-    // is, so this effect still needs to key on scopeKey as a whole.)
-    sessionStore.scopeKey;
-    if (aid) {
-      void loadEvents(aid);
-      void loadSaved(aid);
-    }
-  });
-
-  // Recompute when the date range or environment changes, but NOT merely
-  // because the app changed — the effect above already recomputes on an app
-  // switch (via loadEvents). This is the one page (of 24) that tracks
-  // `currentEnvId` directly instead of `scopeKey`: `scopeKey` folds the app
-  // id in too, so tracking it here would also re-fire this effect on an app
-  // switch — the exact thing `untrack()` below exists to prevent. That used
-  // to be masked rather than avoided: it was a no-op only because Svelte 5
-  // happens to run effects in registration order and the sibling
-  // `loadEvents` effect's first statement is a synchronous `steps = []`
-  // before its first `await`, so by the time this effect's untracked
-  // `steps.length >= 2` check ran on an app switch, it always saw `[]`.
-  // Neither ordering nor that reset is a documented contract, and without
-  // one, `compute()` has no request-ordering guard — a stale-steps request
-  // for the old app could resolve after a fresh one and overwrite a correct
-  // funnel with one computed from the old step list. Tracking `currentEnvId`
-  // directly is the only new trigger this effect actually needs, and it
-  // removes the dependency on that ordering instead of relying on it.
-  $effect(() => {
-    const win = range;
-    sessionStore.currentEnvId;
-    untrack(() => {
-      const aid = sessionStore.currentAppId;
-      if (aid && steps.length >= 2) void compute(aid, win);
-    });
-  });
-
-  function addStep() {
-    if (picked) steps = [...steps, picked];
-  }
-
-  function removeStep(i: number) {
-    steps = steps.filter((_, idx) => idx !== i);
-  }
-
-  function onCompute() {
-    const aid = sessionStore.currentAppId;
-    if (aid) void compute(aid, range);
-  }
-
-  function retry() {
-    const aid = sessionStore.currentAppId;
-    if (aid) void loadEvents(aid);
-  }
-
-  async function refresh() {
-    const aid = sessionStore.currentAppId;
-    if (!aid) return;
-    refreshing = true;
-    try {
-      await Promise.all([loadEvents(aid), loadSaved(aid)]);
-    } finally {
-      refreshing = false;
-    }
-  }
-
-  // Wraps this page's OWN refresh rather than replacing it: the body below
-  // does page-specific work a generic sweep would drop. `pageRefresher` adds
-  // the server force window and the wait for the recompute to land, so a page
-  // button and the one in the top bar now mean the same thing.
-  const refresher = pageRefresher(refresh);
-
-  const overallConv = $derived(result ? (result.steps.at(-1)?.conv_from_start ?? 0) : 0);
-  const pickerOptions = $derived(available.map((ev) => ({ value: ev.name, label: ev.name })));
 </script>
 
   <PageHeader title={t('funnels.title')} subtitle={t('funnels.subtitle')}>
     {#snippet refresh()}
-      <RefreshButton onclick={refresher.run} loading={refresher.busy || refreshing} />
+      <RefreshButton onclick={refresher.run} loading={refresher.busy || view.busy} />
     {/snippet}
   </PageHeader>
 
@@ -380,11 +414,11 @@
       />
     </div>
 
-  {#if loadingEvents}
+  {#if catalogView.loading}
     <Skeleton rows={4} />
-  {:else if error && available.length === 0}
-    <ErrorState title={t('funnels.error.events')} error={catalogView.error ? catalogView : error} onretry={retry} />
-  {:else if available.length === 0}
+  {:else if catalogView.error && events.length === 0}
+    <ErrorState title={t('funnels.error.events')} error={catalogView} onretry={refresh} />
+  {:else if events.length === 0}
     <!-- The catalogue is a fixed 90 days, not the picker's window — so this is
          the one empty state on the page that may say "yet". -->
     <EmptyState
@@ -416,7 +450,7 @@
                   <button
                     type="button"
                     title={t('funnels.duplicate')}
-                    aria-label={t('funnels.duplicate')}
+                    aria-label={t('funnels.duplicateNamed', { name: f.name })}
                     use:lockTip={writeLock}
                     onclick={() => duplicateFunnel(f)}
                   >
@@ -425,7 +459,7 @@
                   <button
                     type="button"
                     title={t('common.delete')}
-                    aria-label={t('common.delete')}
+                    aria-label={t('funnels.deleteNamed', { name: f.name })}
                     use:lockTip={writeLock}
                     onclick={() => openDeleteConfirm(f)}
                   >
@@ -440,69 +474,161 @@
     {/if}
 
     <div class="grid">
-      <Card title={t('funnels.card.builder')}>
-        {#if steps.length === 0}
-          <EmptyState size="section" title={t('funnels.empty.noSteps')} description={t('funnels.addTwoSteps')} />
-        {:else}
-          <ol class="steps">
-            {#each steps as step, i (i)}
-              <li class="step">
-                <span class="snum">{i + 1}</span>
-                <span class="sname mono truncate">{step}</span>
-                <button class="remove" type="button" title={t('funnels.removeStep')} aria-label={t('funnels.removeStep')} onclick={() => removeStep(i)}><Icon name="x" size={14} /></button>
-              </li>
-            {/each}
-          </ol>
-        {/if}
-
-        <div class="add-row">
-          <Select bind:value={picked} options={pickerOptions} ariaLabel={t('funnels.eventToAdd')} size="sm" />
-          <Button variant="secondary" size="sm" onclick={addStep}>{t('funnels.addStep')}</Button>
-        </div>
-
-        <div class="compute-row">
-          <Button variant="primary" onclick={onCompute} disabled={steps.length < 2} loading={computing}>
-            {t('funnels.compute')}
-          </Button>
-          {#if loadedId}
-            <Button variant="secondary" size="sm" onclick={openUpdateDialog} disabled={steps.length < 2} lockedReason={writeLock}>{t('funnels.update')}</Button>
-            <Button variant="secondary" size="sm" onclick={openSaveDialog} disabled={steps.length < 2} lockedReason={writeLock}>{t('funnels.saveAsNew')}</Button>
+      <Card title={loaded ? loaded.name : t('funnels.card.builder')}>
+        {#key replaced}
+          <FunnelEditor
+            appId={sessionStore.currentAppId ?? ''}
+            {def}
+            {events}
+            {properties}
+            onchange={(next) => (def = next)}
+          />
+        {/key}
+        <div class="save-row">
+          {#if loaded}
+            <Button
+              variant={edited ? 'primary' : 'secondary'}
+              size="sm"
+              onclick={openUpdateDialog}
+              disabled={!!issue}
+              lockedReason={writeLock}>{t('funnels.update')}</Button>
+            <Button variant="secondary" size="sm" onclick={openSaveDialog} disabled={!!issue} lockedReason={writeLock}>{t('funnels.saveAsNew')}</Button>
+            {#if edited}<span class="faint hint">{t('funnels.unsaved')}</span>{/if}
           {:else}
-            <Button variant="secondary" size="sm" onclick={openSaveDialog} disabled={steps.length < 2} lockedReason={writeLock}>{t('funnels.saveTemplate')}</Button>
-          {/if}
-          {#if steps.length < 2}
-            <span class="faint hint">{t('funnels.needTwoSteps')}</span>
+            <Button variant="secondary" size="sm" onclick={openSaveDialog} disabled={!!issue} lockedReason={writeLock}>{t('funnels.save')}</Button>
           {/if}
         </div>
       </Card>
 
       <Card title={t('funnels.card.results')}>
         {#snippet actions()}
-          {#if computing && result}
+          {#if view.busy && result}
             <span class="updating-tag"><Spinner size={13} /> {t('funnels.updating')}</span>
           {/if}
         {/snippet}
-        {#if computing && !result}
+        {#if issue}
+          <div class="notice"><InlineNotice tone="info">{t(issue)}</InlineNotice></div>
+        {:else if view.error && result}
+          <div class="notice">
+            <InlineNotice tone="error">
+              {t(behind ? 'funnels.error.older' : 'funnels.error.update')} {loadErrorText(view.error)}
+              {#snippet action()}
+                <Button variant="secondary" size="sm" onclick={refresher.run}>{t('common.retry')}</Button>
+              {/snippet}
+            </InlineNotice>
+          </div>
+        {/if}
+        {#if result && view.answers}
+          <div class="results" class:updating={view.busy || !!issue}>
+            {#if result.archived_before}
+              <InlineNotice tone="warning">
+                {t('funnels.archived', { date: formatDateTime(result.archived_before) })}
+              </InlineNotice>
+            {/if}
+            {#if result.total_entered === 0}
+              <EmptyState
+                size="section"
+                title={t('funnels.empty.nobody')}
+                description={t('funnels.empty.nobodyBody', { step: names[0] })}
+              />
+            {:else}
+              <div>
+                <StatTiles min={140}>
+                  <StatTile label={t('funnels.entered')} value={formatNumber(result.total_entered)} />
+                  <StatTile
+                    label={t('funnels.converted')}
+                    value={formatNumber(result.steps[result.steps.length - 1].count)}
+                  />
+                  <StatTile
+                    label={t('funnels.overallConversion')}
+                    value={formatPercent(result.steps[result.steps.length - 1].conv_from_start)}
+                  />
+                  <StatTile
+                    label={t('funnels.medianToConvert')}
+                    value={formatSpan(result.time_to_convert?.median_secs)}
+                  />
+                </StatTiles>
+                {#if result.excluded > 0}
+                  <p class="faint hint excluded">
+                    {t('funnels.excluded', { people: tn('common.plural.user', result.excluded) })}
+                  </p>
+                {/if}
+              </div>
+              <div class="views">
+                <SegmentedControl
+                  size="sm"
+                  ariaLabel={t('funnels.view')}
+                  value={tab}
+                  options={[
+                    { value: 'steps', label: t('funnels.view.steps') },
+                    { value: 'time', label: t('funnels.view.time') },
+                    { value: 'trend', label: t('funnels.view.trend') },
+                  ]}
+                  onchange={(v) => (tab = v as Tab)}
+                />
+                {#if tab === 'steps'}
+                  <SegmentedControl
+                    size="sm"
+                    ariaLabel={t('funnels.basis')}
+                    value={basis}
+                    options={[
+                      { value: 'overall', label: t('funnels.basis.overall') },
+                      { value: 'previous', label: t('funnels.basis.previous') },
+                    ]}
+                    onchange={(v) => (basis = v as typeof basis)}
+                  />
+                  <SegmentedControl
+                    size="sm"
+                    ariaLabel={t('funnels.layout')}
+                    value={layout}
+                    options={[
+                      { value: 'columns', label: t('funnels.layout.columns') },
+                      { value: 'rows', label: t('funnels.layout.rows') },
+                      { value: 'taper', label: t('funnels.layout.taper') },
+                    ]}
+                    onchange={(v) => (layout = v as FunnelLayout)}
+                  />
+                {/if}
+              </div>
+              {#if tab === 'steps'}
+                <!-- The funnels carry their names; bars only their colour. -->
+                {#if series.length > 1 && layout !== 'taper'}
+                  <ul class="legend">
+                    {#each series as s, k (k)}
+                      <li><span class="swatch" style:--c={s.color}></span>{s.name}</li>
+                    {/each}
+                  </ul>
+                {/if}
+                <FunnelChart {result} {names} {series} {layout} {basis} onpeople={openPeople} />
+                {#if result.breakdown && result.breakdown.length > charted.length}
+                  <p class="faint hint">{t('funnels.breakdown.charted', { n: charted.length })}</p>
+                {/if}
+                <FunnelTable {result} {names} {colorOf} labelOf={rowLabel} onpeople={openPeople} />
+              {:else if tab === 'time'}
+                <FunnelTimes {result} {names} />
+              {:else}
+                <FunnelTrend {result} />
+              {/if}
+            {/if}
+          </div>
+        {:else if view.error}
+          <ErrorState title={t('funnels.error.compute')} error={view.error} onretry={refresher.run} size="section" />
+        {:else if !issue}
           <Skeleton rows={6} />
-        {:else if error && !result}
-          <ErrorState title={t('funnels.error.compute')} error={computeFailure ?? error} onretry={onCompute} size="section" />
-        {:else if result}
-          <div class="summary" class:updating={computing}>
-            <StatTiles min={150}>
-              <StatTile label={t('funnels.entered')} value={formatNumber(result.total_entered)} />
-              <StatTile label={t('funnels.overallConversion')} value={formatPercent(overallConv)} />
-            </StatTiles>
-          </div>
-          <div class="chart-wrap">
-            <FunnelChart result={result} />
-          </div>
-        {:else}
-          <EmptyState size="section" title={t('funnels.empty.notComputed')} description={t('funnels.computePrompt')} />
         {/if}
       </Card>
     </div>
   {/if}
   </div>
+
+  {#if people && sessionStore.currentAppId}
+    <FunnelPeopleModal
+      appId={sessionStore.currentAppId}
+      question={people.question}
+      title={people.title}
+      onclose={() => (people = null)}
+    />
+  {/if}
 
   <Modal
     bind:open={showDetailsDialog}
@@ -518,19 +644,16 @@
         bind:value={dialogDesc}
         placeholder={t('funnels.placeholder.description')}
       />
-      <p class="dialog-hint">
-        {t('funnels.dialog.stepsHint', { n: formatNumber(steps.length) })}
-      </p>
     </div>
     {#snippet footer()}
       <Button variant="secondary" onclick={closeDialog} disabled={savingDialog}>{t('common.cancel')}</Button>
       <Button
         variant="primary"
         onclick={submitDialog}
-        disabled={!dialogName.trim() || steps.length < 2}
+        disabled={!dialogName.trim() || !!issue}
         loading={savingDialog}
       >
-        {dialogMode === 'edit' ? t('funnels.dialog.saveChanges') : t('funnels.saveTemplate')}
+        {dialogMode === 'edit' ? t('funnels.dialog.saveChanges') : t('funnels.save')}
       </Button>
     {/snippet}
   </Modal>
@@ -560,71 +683,14 @@
   }
   .grid {
     display: grid;
-    grid-template-columns: minmax(300px, 360px) 1fr;
+    grid-template-columns: minmax(300px, 360px) minmax(0, 1fr);
     gap: var(--page-gap) 28px;
     align-items: start;
   }
 
-  .steps {
-    list-style: none;
-    margin: 0;
-    padding: 0;
+  .save-row {
     display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-  .step {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 7px 9px 7px 8px;
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-  }
-  .snum {
-    display: grid;
-    place-items: center;
-    width: 20px;
-    height: 20px;
-    border-radius: 50%;
-    background: var(--surface-3);
-    color: var(--text-muted);
-    font-size: var(--text-xs);
-    font-weight: var(--weight-strong);
-    flex-shrink: 0;
-  }
-  .sname {
-    flex: 1;
-    min-width: 0;
-    font-size: var(--text-xs);
-  }
-  .remove {
-    background: none;
-    border: none;
-    color: var(--text-faint);
-    font-size: var(--text-xs);
-    line-height: 1;
-    padding: 3px 5px;
-    border-radius: var(--radius-sm);
-    flex-shrink: 0;
-  }
-  .remove:hover {
-    color: var(--error);
-    background: var(--error-soft);
-  }
-
-  /* A grid, not a flex row, so the Select's root stretches to the free
-     width without reaching into its markup. */
-  .add-row {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    gap: 8px;
-    margin-top: 12px;
-  }
-
-  .compute-row {
-    display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 10px;
     margin-top: 14px;
@@ -632,15 +698,52 @@
     border-top: 1px solid var(--border);
   }
   .hint {
+    margin: 0;
     font-size: var(--text-xs);
   }
 
-  .summary {
-    margin-bottom: 20px;
+  .notice {
+    margin-bottom: 14px;
+  }
+  .results {
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
     transition: opacity 0.12s ease;
   }
-  .summary.updating {
-    opacity: 0.75;
+  .results.updating {
+    opacity: 0.6;
+  }
+  .excluded {
+    margin-top: 8px;
+  }
+  .views {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .legend {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 16px;
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+  }
+  .legend li {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    overflow-wrap: anywhere;
+  }
+  .swatch {
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+    background: var(--c);
+    flex-shrink: 0;
   }
   .updating-tag {
     display: inline-flex;
@@ -649,13 +752,10 @@
     font-size: var(--text-xs);
     color: var(--text-muted);
   }
-  .chart-wrap {
-    padding-top: 4px;
-  }
 
   @media (max-width: 900px) {
     .grid {
-      grid-template-columns: 1fr;
+      grid-template-columns: minmax(0, 1fr);
     }
   }
 
@@ -725,10 +825,5 @@
     display: flex;
     flex-direction: column;
     gap: 14px;
-  }
-  .dialog-hint {
-    font-size: var(--text-xs);
-    color: var(--text-faint);
-    margin: 0;
   }
 </style>

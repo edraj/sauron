@@ -638,9 +638,9 @@ async fn the_upper_bound_reaches_every_screen_query() {
     db.cleanup().await;
 }
 
-/// `funnel` and `journey_graph` build their bind sequence in a LOOP, so the
-/// upper bound's index depends on the step count. Two steps and four steps
-/// therefore land it in different places, and both are asked.
+/// `journey_graph` builds its bind sequence in a LOOP, so the upper bound's
+/// index depends on the step count. The funnel's binds number themselves, but
+/// it is asked at several step counts for the same reason.
 #[tokio::test]
 async fn the_upper_bound_survives_a_variable_length_bind_sequence() {
     let Some(db) = TestDb::setup().await else {
@@ -667,18 +667,9 @@ async fn the_upper_bound_survives_a_variable_length_bind_sequence() {
             ],
         ] {
             let n = steps.len();
-            let o = repo::funnel(&mut conn, scope.clone(), &steps, open())
-                .await
-                .unwrap_or_else(|e| panic!("{label} funnel({n}) open: {e}"));
-            let c = repo::funnel(&mut conn, scope.clone(), &steps, closed())
-                .await
-                .unwrap_or_else(|e| panic!("{label} funnel({n}) closed: {e}"));
-            drops(
-                &format!("{label} funnel({n}) step 0"),
-                o[0].count,
-                c[0].count,
-                1,
-            );
+            let o = common::funnel_counts(&mut conn, scope.clone(), &steps, open()).await;
+            let c = common::funnel_counts(&mut conn, scope.clone(), &steps, closed()).await;
+            drops(&format!("{label} funnel({n}) step 0"), o[0], c[0], 1);
         }
 
         let (o_nodes, _) = repo::journey_graph(&mut conn, scope.clone(), open(), 5)

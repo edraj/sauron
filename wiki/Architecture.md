@@ -134,24 +134,25 @@ service.
 
 ### Funnels — distinct people, in order
 
-One CTE per step; each step is matched **per person** and only at-or-after the previous
-step's time:
+One read of the step events, ordered by person and time, each marked with the steps it
+can satisfy:
 
 ```sql
--- one CTE per step; each must happen at-or-after the previous, per person
-s0 AS (SELECT distinct_id, min(occurred_at) AS t
-       FROM analytics_events
-       WHERE app_id = $1 AND name = 'signup_started'
-       GROUP BY distinct_id),
-s1 AS (SELECT a.distinct_id, min(a.occurred_at) AS t
-       FROM analytics_events a
-       JOIN s0 ON s0.distinct_id = a.distinct_id
-       WHERE a.name = 'signup_completed' AND a.occurred_at >= s0.t
-       GROUP BY a.distinct_id)
--- a step's count = the number of distinct people in its CTE
+SELECT distinct_id, occurred_at,
+       (CASE WHEN name = ANY('{signup_started}')   THEN 1 ELSE 0 END)
+     + (CASE WHEN name = ANY('{signup_completed}') THEN 2 ELSE 0 END) AS mask
+FROM analytics_events
+WHERE app_id = $1 AND occurred_at >= $2 AND occurred_at < $3
+  AND name = ANY('{signup_started,signup_completed}')
+ORDER BY distinct_id, occurred_at, id;
 ```
 
-Conversion and step drop-off come from the per-step counts.
+The API streams those rows and walks each person's events once
+(`backend/crates/sauron-db/src/funnel/`). A person counts once, at the furthest step they
+reached within the conversion window: 14 days from their first step unless the funnel
+says otherwise. One event satisfies one step, so a funnel that repeats an event needs it
+to happen twice. Times, the trend, breakdowns and the people behind a step come from the
+same walk. Archived (Parquet) events are not read; the answer says when that matters.
 
 ### Screen dwell — gap to the next event
 

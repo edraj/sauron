@@ -11056,112 +11056,6 @@ pub async fn list_analytics_events(
 }
 
 // ===========================================================================
-// Funnel (ordered multi-step conversion)
-// ===========================================================================
-
-#[derive(Debug, QueryableByName, serde::Serialize, utoipa::ToSchema)]
-pub struct FunnelStepCount {
-    #[diesel(sql_type = BigInt)]
-    pub step: i64,
-    #[diesel(sql_type = BigInt)]
-    pub count: i64,
-}
-
-/// The chained-CTE SQL [`funnel`] runs, for `steps.len()` steps under `env`.
-///
-/// Split out of [`funnel`] only so a test can `EXPLAIN` the *real* query rather
-/// than a hand-transcribed lookalike — the property this query has to keep
-/// (every step prunes to the `since` window) lives in the plan, not in the
-/// counts, so a result-comparing test cannot see it. Retyping the SQL into the
-/// test would measure the copy instead, the trap `device_env_rollup`'s
-/// `EXPLAIN` tests call out.
-pub fn funnel_sql(env: &EnvFilter, range: &Range, steps: usize) -> String {
-    // $1 = app_id, $2 = since, $3 = env (only when env is One), then each step name in
-    // order starting at the next free index.
-    //
-    // The env predicate must apply to EVERY step's CTE, not just s0: each s{i} independently
-    // re-reads `analytics_events`, so scoping only s0 would let a step-0 candidate whose
-    // later step happened in a *different* environment count anyway — silently widening the
-    // funnel past the selected environment instead of erroring. `s0` has no table alias
-    // (bare `analytics_events`); `s{i>0}` aliases it `a` — `sql_fragment` (unqualified) is
-    // right for the former, `sql_fragment_for("a", ..)` for the rest.
-    let base_idx = if env.consumes_bind() { 4 } else { 3 };
-    let env_sql_bare = env.sql_fragment(3);
-    let env_sql_aliased = env.sql_fragment_for("a", 3);
-    // After every step name, which is the last bind the loop below allocates.
-    //
-    // Unlike the lower bound on steps 1..N, this one is NOT redundant by
-    // construction: `s{i}.t >= s{i-1}.t` bounds a step from BELOW only, so a
-    // step that happened after the window's end would still be counted. Every
-    // step therefore carries it.
-    let upper_idx = base_idx + steps;
-    let up_bare = range.upper_sql("occurred_at", upper_idx);
-    let up_aliased = range.upper_sql_for("a", "occurred_at", upper_idx);
-
-    let mut ctes: Vec<String> = Vec::new();
-    let mut selects: Vec<String> = Vec::new();
-    for i in 0..steps {
-        let name_param = i + base_idx;
-        if i == 0 {
-            ctes.push(format!(
-                "s0 AS (SELECT distinct_id, min(occurred_at) AS t FROM analytics_events \
-                 WHERE app_id=$1 AND occurred_at>=$2 AND name=${name_param}{env_sql_bare}{up_bare} GROUP BY distinct_id)"
-            ));
-        } else {
-            let prev = i - 1;
-            // `a.occurred_at>=$2` is redundant *by construction* and deliberately kept:
-            // s{i}.t >= s{i-1}.t >= .. >= s0.t >= $2, so every row this predicate could
-            // exclude is one `a.occurred_at >= s{prev}.t` already excludes. It cannot
-            // change a single count — it exists purely so the planner can prune.
-            //
-            // Without it these CTEs carry no constant time bound at all (only the
-            // correlated `>= s{prev}.t`, whose value is not known until the join runs),
-            // so `analytics_events` could not be pruned and every step past 0 scanned
-            // EVERY partition — the whole retained history of that event name — while
-            // step 0 correctly read only the `since` window. Cost therefore scaled with
-            // total retained data instead of `since_days`, which is what eventually
-            // crosses `sauron-api`'s 30s TimeoutLayer and surfaces as a 503.
-            ctes.push(format!(
-                "s{i} AS (SELECT a.distinct_id, min(a.occurred_at) AS t FROM analytics_events a \
-                 JOIN s{prev} ON s{prev}.distinct_id = a.distinct_id \
-                 WHERE a.app_id=$1 AND a.name=${name_param}{env_sql_aliased}{up_aliased} AND a.occurred_at>=$2 \
-                 AND a.occurred_at >= s{prev}.t \
-                 GROUP BY a.distinct_id)"
-            ));
-        }
-        selects.push(format!(
-            "SELECT {i}::bigint AS step, (SELECT count(*) FROM s{i})::bigint AS count"
-        ));
-    }
-    format!(
-        "WITH {} {} ORDER BY step",
-        ctes.join(", "),
-        selects.join(" UNION ALL ")
-    )
-}
-
-/// Ordered funnel: how many distinct people did step 0, then step 1 at-or-after
-/// their step-0 time, and so on. Built as a chained-CTE query over the steps.
-pub async fn funnel(
-    conn: &mut AsyncPgConnection,
-    scope: ReadScope,
-    steps: &[String],
-    range: Range,
-) -> QueryResult<Vec<FunnelStepCount>> {
-    let sql = funnel_sql(&scope.env, &range, steps.len());
-
-    let mut query = diesel::sql_query(sql)
-        .into_boxed::<diesel::pg::Pg>()
-        .bind::<SqlUuid, _>(scope.app_id)
-        .bind::<Timestamptz, _>(range.from);
-    query = crate::bind_env!(query, &scope.env);
-    for step in steps {
-        query = query.bind::<Text, _>(step.clone());
-    }
-    crate::bind_range!(query, range).get_results(conn).await
-}
-
-// ===========================================================================
 // Journeys (step-indexed transition graph for a Sankey)
 // ===========================================================================
 
@@ -11919,8 +11813,13 @@ pub struct SavedFunnelRow {
     pub name: String,
     #[diesel(sql_type = Nullable<Text>)]
     pub description: Option<String>,
+    /// `funnel::def::StepDef`s. A funnel saved before steps had options holds
+    /// plain event names here; both spellings deserialize.
     #[diesel(sql_type = Jsonb)]
     pub steps: Value,
+    /// `funnel::def::FunnelOptions`. `{}` (every default) on older rows.
+    #[diesel(sql_type = Jsonb)]
+    pub options: Value,
     #[diesel(sql_type = Nullable<Text>)]
     pub created_by_name: Option<String>,
     #[diesel(sql_type = Timestamptz)]
@@ -11929,7 +11828,8 @@ pub struct SavedFunnelRow {
     pub updated_at: DateTime<Utc>,
 }
 
-const SAVED_FUNNEL_SELECT: &str = "SELECT sf.id, sf.app_id, sf.name, sf.description, sf.steps, \
+const SAVED_FUNNEL_SELECT: &str =
+    "SELECT sf.id, sf.app_id, sf.name, sf.description, sf.steps, sf.options, \
     u.name AS created_by_name, sf.created_at, sf.updated_at \
     FROM saved_funnels sf LEFT JOIN users u ON u.id = sf.created_by ";
 
@@ -11953,22 +11853,39 @@ pub async fn create_saved_funnel(
     name: &str,
     description: Option<&str>,
     steps: &Value,
+    options: &Value,
 ) -> QueryResult<SavedFunnelRow> {
     diesel::sql_query(format!(
         "WITH ins AS ( \
-           INSERT INTO saved_funnels (app_id, name, description, steps, created_by) \
-           VALUES ($1, $2, $3, $4, $5) RETURNING * \
+           INSERT INTO saved_funnels (app_id, name, description, steps, created_by, options) \
+           VALUES ($1, $2, $3, $4, $5, $6) RETURNING * \
          ) {} FROM ins sf LEFT JOIN users u ON u.id = sf.created_by",
         // reuse the same projection but from the CTE
-        "SELECT sf.id, sf.app_id, sf.name, sf.description, sf.steps, u.name AS created_by_name, sf.created_at, sf.updated_at"
+        "SELECT sf.id, sf.app_id, sf.name, sf.description, sf.steps, sf.options, u.name AS created_by_name, sf.created_at, sf.updated_at"
     ))
     .bind::<SqlUuid, _>(app_id)
     .bind::<Text, _>(name)
     .bind::<Nullable<Text>, _>(description)
     .bind::<Jsonb, _>(steps)
     .bind::<SqlUuid, _>(created_by)
+    .bind::<Jsonb, _>(options)
     .get_result(conn)
     .await
+}
+
+/// A saved funnel's `options`, or `None` if this app has no such funnel.
+pub async fn saved_funnel_options(
+    conn: &mut AsyncPgConnection,
+    app_id: Uuid,
+    id: Uuid,
+) -> QueryResult<Option<Value>> {
+    use crate::schema::saved_funnels as sf;
+    sf::table
+        .filter(sf::app_id.eq(app_id).and(sf::id.eq(id)))
+        .select(sf::options)
+        .first(conn)
+        .await
+        .optional()
 }
 
 /// Returns number of rows updated (0 → not found / wrong app).
@@ -11979,9 +11896,10 @@ pub async fn update_saved_funnel(
     name: &str,
     description: Option<&str>,
     steps: &Value,
+    options: &Value,
 ) -> QueryResult<usize> {
     diesel::sql_query(
-        "UPDATE saved_funnels SET name=$3, description=$4, steps=$5, updated_at=now() \
+        "UPDATE saved_funnels SET name=$3, description=$4, steps=$5, options=$6, updated_at=now() \
          WHERE app_id=$1 AND id=$2",
     )
     .bind::<SqlUuid, _>(app_id)
@@ -11989,6 +11907,7 @@ pub async fn update_saved_funnel(
     .bind::<Text, _>(name)
     .bind::<Nullable<Text>, _>(description)
     .bind::<Jsonb, _>(steps)
+    .bind::<Jsonb, _>(options)
     .execute(conn)
     .await
 }

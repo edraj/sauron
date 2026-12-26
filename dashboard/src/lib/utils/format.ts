@@ -306,6 +306,16 @@ export function formatDuration(ms: number | null | undefined): string {
   return `${h}h ${String(m % 60).padStart(2, '0')}m`;
 }
 
+/** {@link formatDuration} for spans that can run to weeks: "3d 4h", "12d". */
+export function formatSpan(secs: number | null | undefined): string {
+  if (secs === null || secs === undefined || Number.isNaN(secs) || secs < 86_400) {
+    return formatDuration(secs === null || secs === undefined ? secs : secs * 1000);
+  }
+  const hours = Math.round(secs / 3600);
+  const d = Math.floor(hours / 24);
+  return hours % 24 === 0 ? `${d}d` : `${d}d ${hours % 24}h`;
+}
+
 /** Milliseconds between two ISO timestamps (end - start). */
 export function durationBetween(
   start: string | number | Date,

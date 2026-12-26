@@ -19,7 +19,7 @@ code decides.
 |---|---|---|
 | `*_pkey1 (id, occurred_at)` | 3.5+0.9+3.5 GB | ACTIVE — row identity, detail fetches |
 | `*_app_time_id / project_idx / app_occurred (app, time[, id])` | 5.0+0.9+3.5 GB | ACTIVE — keyset list pagination |
-| `analytics_name_idx (app, name, time)` | 5.2 GB | ACTIVE — funnels (raw by design, `funnel_sql` binds step names), `name` search |
+| `analytics_name_idx (app, name, time)` | 5.2 GB | ACTIVE — funnels (raw by design, `funnel::fetch` binds step names), `name` search |
 | `*_app_screen_time (app, screen, time) WHERE screen NOT NULL` | 4.9+1.2 GB | ACTIVE — screen-detail drill-down samples; screens legacy fallback |
 | `*_app_env_time_users (app, env, time) INCLUDE (distinct_id)` | 6.6+1.7 GB | ACTIVE — env-scoped list/search keyset is `(app, env, time DESC)`-shaped; also active-users/series legacy fallback |
 | `*_app_distinct_time / distinct_idx (app, distinct, time)` | 5.0+1.3 GB | ACTIVE — person timeline (time-ordered per user) |

@@ -62,19 +62,15 @@ export const refreshA2 = {
   'funnels.toast.deleted': { en: 'Funnel deleted.', ar: 'تم حذف المسار.' },
   'funnels.copyOf': { en: 'Copy of {name}', ar: 'نسخة من {name}' },
   'funnels.duplicate': { en: 'Duplicate', ar: 'نسخ' },
+  'funnels.duplicateNamed': { en: 'Duplicate {name}', ar: 'نسخ {name}' },
+  'funnels.deleteNamed': { en: 'Delete {name}', ar: 'حذف {name}' },
   // A saved funnel always has two steps or more (saving needs two), so the
   // English never meets n = 1; Arabic sidesteps the dual/plural split.
   'funnels.stepCount': { en: '{n} steps', ar: 'الخطوات: {n}' },
-  'funnels.empty.noSteps': { en: 'No steps yet', ar: 'لا توجد خطوات بعد' },
-  'funnels.empty.notComputed': { en: 'Nothing computed yet', ar: 'لم يُحتسب شيء بعد' },
   'funnels.optional': { en: 'optional', ar: 'اختياري' },
-  'funnels.dialog.saveTitle': { en: 'Save funnel template', ar: 'حفظ قالب المسار' },
-  'funnels.dialog.editTitle': { en: 'Edit funnel template', ar: 'تعديل قالب المسار' },
+  'funnels.dialog.saveTitle': { en: 'Save funnel', ar: 'حفظ المسار' },
+  'funnels.dialog.editTitle': { en: 'Update funnel', ar: 'تحديث المسار' },
   'funnels.dialog.saveChanges': { en: 'Save changes', ar: 'حفظ التغييرات' },
-  'funnels.dialog.stepsHint': {
-    en: '{n} steps will be saved from the builder.',
-    ar: 'سيتم حفظ الخطوات ({n}) من المُنشئ.',
-  },
   'funnels.deleteMessage': {
     en: '“{name}” will be permanently removed. This can’t be undone.',
     ar: 'ستتم إزالة «{name}» نهائيًا. لا يمكن التراجع عن ذلك.',
@@ -169,8 +165,6 @@ export const refreshA2 = {
   'inspector.boundedBy': { en: '{why} — bounded by: {bounded}', ar: '{why} — محدود بـ: {bounded}' },
 
   // --- funnel, activity and journey charts: text built around a value ---------
-  'funnels.dropOff': { en: '{pct} drop-off', ar: 'تسرّب {pct}' },
-  'funnels.continued': { en: '{n} of {total} continued', ar: 'استمر {n} من {total}' },
   'users.activity.active': { en: 'active', ar: 'نشط' },
   'users.activity.new': { en: 'new', ar: 'جديد' },
   'users.activity.tip': { en: '{active} active · {new} new', ar: '{active} نشط · {new} جديد' },

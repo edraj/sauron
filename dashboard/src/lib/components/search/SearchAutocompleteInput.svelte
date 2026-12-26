@@ -43,6 +43,14 @@
      * `bind:value` alone must not drive a request.
      */
     onSearch?: (query: string) => void;
+    /** What this box filters, for a screen reader, when no label names it. */
+    ariaLabel?: string;
+    /**
+     * Also run the query when focus leaves the box. For a filter that is one
+     * field of a form: there, text left behind unapplied would be lost without
+     * a word. A search box above a list should NOT set this.
+     */
+    applyOnLeave?: boolean;
   }
 
   let {
@@ -52,6 +60,8 @@
     placeholder = undefined,
     error = null,
     onSearch,
+    ariaLabel = undefined,
+    applyOnLeave = false,
   }: Props = $props();
 
   let schema = $state<SchemaDefinition | null>(null);
@@ -183,6 +193,15 @@
     }
   }
 
+  function handleLeave(e: FocusEvent) {
+    if (!applyOnLeave || !pending) return;
+    if (e.relatedTarget instanceof Node && rootEl?.contains(e.relatedTarget)) return;
+    // Switching to another window also takes focus, but the input stays the
+    // active element: the reader has gone to look something up, not finished.
+    if (document.activeElement === inputEl) return;
+    submit();
+  }
+
   function clear() {
     // Clearing applies immediately rather than waiting for another Search
     // click: an X that empties the box while the old query still filters the
@@ -215,13 +234,14 @@
   }}
 />
 
-<div class="sac" bind:this={rootEl}>
+<div class="sac" bind:this={rootEl} onfocusout={handleLeave}>
   <div class="shell" class:invalid={!!error}>
     <span class="ic" aria-hidden="true"><Icon name="search" size={15} /></span>
     <input
       bind:this={inputEl}
       type="text"
       role="combobox"
+      aria-label={ariaLabel}
       aria-expanded={open}
       aria-autocomplete="list"
       aria-controls="sac-listbox"

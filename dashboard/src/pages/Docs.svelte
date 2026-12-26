@@ -724,17 +724,15 @@ TIER_DROP_LAG_HOURS=24`;
   ];
 
   // --- "under the hood" content (accurate to the shipped backend) ----------
-  const funnelSql = `-- one CTE per step; each must happen at-or-after the previous, per person
-s0 AS (SELECT distinct_id, min(occurred_at) AS t
-       FROM analytics_events
-       WHERE app_id = $1 AND name = 'signup_started'
-       GROUP BY distinct_id),
-s1 AS (SELECT a.distinct_id, min(a.occurred_at) AS t
-       FROM analytics_events a
-       JOIN s0 ON s0.distinct_id = a.distinct_id
-       WHERE a.name = 'signup_completed' AND a.occurred_at >= s0.t
-       GROUP BY a.distinct_id)
--- a step's count = the number of distinct people in its CTE`;
+  const funnelSql = `-- one ordered read of the step events, each marked with the steps it can satisfy
+SELECT distinct_id, occurred_at,
+       (CASE WHEN name = ANY('{signup_started}')   THEN 1 ELSE 0 END)
+     + (CASE WHEN name = ANY('{signup_completed}') THEN 2 ELSE 0 END) AS mask
+FROM analytics_events
+WHERE app_id = $1 AND occurred_at >= $2 AND occurred_at < $3
+  AND name = ANY('{signup_started,signup_completed}')
+ORDER BY distinct_id, occurred_at, id;
+-- the API then walks each person's events once and keeps the furthest step they reached`;
 
   const dwellSql = `-- time on a screen = gap to the next event in the same session, capped at 30 min
 SELECT screen, sum(LEAST(raw_ms, 1800000)) AS total_dwell_ms
@@ -1234,7 +1232,7 @@ GROUP BY name, op`;
       <ol class="mini-steps">
         <li>{t('projects.open')} <a href="#/funnels">{t('funnels.title')}</a> {t('dp.funnels.addStages')} <b>in order</b> (2–10 steps).</li>
         <li>{t('docs.analytics.pickRange')}</li>
-        <li><b>{t('docs.analytics.compute')}</b> {t('dp.funnels.seeConversion')}</li>
+        <li>{t('dp.funnels.seeConversion')}</li>
       </ol>
       <p class="faint fine">
         {t('docs.analytics.stepOrder.a')} <code class="ic">identify()</code>
@@ -1573,7 +1571,7 @@ GROUP BY name, op`;
             <h4 class="q-h">{t('docs.analytics.funnelsDistinct')}</h4>
             <CodeBlock code={funnelSql} language="sql" />
             <p class="muted q-note">
-              {t('docs.analytics.oneCte')} <b>{t('dp.analytics.perPerson')}</b> {t('dp.analytics.atOrAfter')}
+              {t('docs.analytics.funnelWalk')}
             </p>
             <h4 class="q-h">{t('docs.analytics.screenDwell')}</h4>
             <CodeBlock code={dwellSql} language="sql" />
