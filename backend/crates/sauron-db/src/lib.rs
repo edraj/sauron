@@ -10,6 +10,7 @@ pub mod device_env_backfill;
 pub mod filter;
 pub mod funnel;
 pub mod identity_merge;
+mod kept_plan;
 pub mod models;
 pub mod org_settings;
 pub mod person_days_backfill;

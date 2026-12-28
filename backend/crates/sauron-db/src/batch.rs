@@ -47,6 +47,7 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use diesel::dsl::sql;
+use diesel::pg::Pg;
 use diesel::prelude::*;
 use diesel::sql_types::{
     Array, BigInt, Integer, Jsonb, Nullable, Text, Timestamptz, Uuid as SqlUuid,
@@ -56,6 +57,7 @@ use diesel_async::{AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::kept_plan::{KeptPlan, KEEP_PLAN, PLAN_AS_USUAL};
 use crate::models::{NewAnalyticsEvent, NewErrorEvent, NewIssue, NewTransaction};
 use crate::schema::*;
 
@@ -292,7 +294,112 @@ pub struct SessionBump {
     pub unhandled_delta: i64,
 }
 
-/// Fold N session bumps into `sessions`, one statement.
+/// Where the session write looks first: sessions that started on or after this,
+/// the start of yesterday (UTC).
+///
+/// Nearly every session a batch touches is this young, and a lookup bounded
+/// here is planned against a handful of partitions. It is planned afresh each
+/// time, because these are the days still filling. The rest are looked up with
+/// a kept plan, which is safe there because they are not. See
+/// [`crate::kept_plan`].
+///
+/// One-sided on purpose. An upper bound as well makes Postgres, before a day
+/// has statistics, take the index on `started_at` for the more selective one
+/// and walk the app's whole day for every session.
+pub(crate) fn recent_sessions_from() -> DateTime<Utc> {
+    (Utc::now().date_naive() - chrono::Duration::days(1))
+        .and_time(chrono::NaiveTime::MIN)
+        .and_utc()
+}
+
+type SessionQuery =
+    diesel::query_builder::BoxedSqlQuery<'static, Pg, diesel::query_builder::SqlQuery>;
+
+/// Bind `rows[ix]` as the thirteen arrays [`SESSION_ROWS`] unnests.
+fn bind_session_rows(q: SessionQuery, rows: &[SessionBump], ix: &[usize]) -> SessionQuery {
+    q.bind::<Array<SqlUuid>, _>(ix.iter().map(|&i| rows[i].app_id).collect::<Vec<_>>())
+        .bind::<Array<Text>, _>(
+            ix.iter()
+                .map(|&i| rows[i].session_id.clone())
+                .collect::<Vec<_>>(),
+        )
+        .bind::<Array<Nullable<Text>>, _>(
+            ix.iter()
+                .map(|&i| rows[i].distinct_id.clone())
+                .collect::<Vec<_>>(),
+        )
+        .bind::<Array<Nullable<Text>>, _>(
+            ix.iter()
+                .map(|&i| rows[i].device_key.clone())
+                .collect::<Vec<_>>(),
+        )
+        .bind::<Array<Timestamptz>, _>(ix.iter().map(|&i| rows[i].first_at).collect::<Vec<_>>())
+        .bind::<Array<Timestamptz>, _>(ix.iter().map(|&i| rows[i].last_at).collect::<Vec<_>>())
+        .bind::<Array<BigInt>, _>(ix.iter().map(|&i| rows[i].events_delta).collect::<Vec<_>>())
+        .bind::<Array<BigInt>, _>(ix.iter().map(|&i| rows[i].errors_delta).collect::<Vec<_>>())
+        .bind::<Array<Jsonb>, _>(
+            ix.iter()
+                .map(|&i| rows[i].context.clone())
+                .collect::<Vec<_>>(),
+        )
+        .bind::<Array<Nullable<Text>>, _>(
+            ix.iter()
+                .map(|&i| rows[i].release.clone())
+                .collect::<Vec<_>>(),
+        )
+        .bind::<Array<Nullable<SqlUuid>>, _>(
+            ix.iter()
+                .map(|&i| rows[i].environment_id)
+                .collect::<Vec<_>>(),
+        )
+        .bind::<Array<Nullable<Text>>, _>(
+            ix.iter().map(|&i| rows[i].ip.clone()).collect::<Vec<_>>(),
+        )
+        .bind::<Array<BigInt>, _>(
+            ix.iter()
+                .map(|&i| rows[i].unhandled_delta)
+                .collect::<Vec<_>>(),
+        )
+}
+
+const SESSION_ROWS: &str =
+    "unnest($1::uuid[], $2::text[], $3::text[], $4::text[], $5::timestamptz[], \
+                 $6::timestamptz[], $7::bigint[], $8::bigint[], $9::jsonb[], $10::text[], \
+                 $11::uuid[], $12::text[], $13::bigint[]) \
+          AS t(app_id, session_id, distinct_id, device_key, first_at, last_at, \
+               events_delta, errors_delta, context, release, environment_id, ip_address, \
+               unhandled_delta)";
+
+/// Add each bump to its session, among the sessions `within` admits, and return
+/// the keys that had one. `within` may use `$14`, bound to
+/// [`recent_sessions_from`].
+fn update_sessions(rows: &[SessionBump], ix: &[usize], within: &str) -> SessionQuery {
+    bind_session_rows(
+        diesel::sql_query(format!(
+            "UPDATE sessions s SET \
+                last_event_at = GREATEST(s.last_event_at, t.last_at), \
+                started_at = LEAST(s.started_at, t.first_at), \
+                events_count = s.events_count + t.events_delta, \
+                errors_count = s.errors_count + t.errors_delta, \
+                unhandled_errors_count = s.unhandled_errors_count + t.unhandled_delta, \
+                distinct_id = COALESCE(t.distinct_id, s.distinct_id), \
+                device_key = COALESCE(t.device_key, s.device_key), \
+                context = CASE WHEN t.context <> '{{}}'::jsonb THEN t.context ELSE s.context END, \
+                release = COALESCE(t.release, s.release), \
+                environment_id = COALESCE(t.environment_id, s.environment_id), \
+                ip_address = COALESCE(t.ip_address, s.ip_address), \
+                updated_at = now() \
+             FROM {SESSION_ROWS} \
+             WHERE s.app_id = t.app_id AND s.session_id = t.session_id AND {within} \
+             RETURNING s.app_id, s.session_id"
+        ))
+        .into_boxed(),
+        rows,
+        ix,
+    )
+}
+
+/// Fold N session bumps into `sessions`.
 ///
 /// The conflict arm is copied from [`crate::repo::bump_session`] unchanged, so
 /// `GREATEST`/`LEAST`/`COALESCE` still decide every field the same way. What
@@ -324,19 +431,20 @@ pub async fn bump_sessions(
     // unique index must include the partition key, and `started_at` is
     // batch-derived and LEAST-movable — in the conflict key it would split one
     // session into a row per batch). The upsert therefore becomes three
-    // statements inside the caller's transaction (`write_rows_once` — this MUST
+    // steps inside the caller's transaction (`write_rows_once` — this MUST
     // run inside one):
     //
     //   1. xact-scoped advisory locks on every (app, session) key, in sorted
     //      order. This is what serializes two batches CREATING the same brand
     //      new session — without a table-wide unique index nothing else can.
-    //   2. UPDATE the keys that exist. Fresh read-committed snapshot per
-    //      statement is load-bearing: after the lock wait in step 1, this
-    //      statement SEES a concurrent creator's committed row. (A
-    //      single-statement CTE version is wrong for exactly that reason —
-    //      it keeps its pre-wait snapshot.)
-    //   3. INSERT the complement, RETURNING the new keys — the same contract
-    //      the old `RETURNING (xmax = 0)` filter produced.
+    //   2. UPDATE the keys that exist, in the recent days and then, for those
+    //      not found there, in the older ones (`recent_sessions_from`). Fresh
+    //      read-committed snapshot per statement is load-bearing: after the
+    //      lock wait in step 1, this statement SEES a concurrent creator's
+    //      committed row. (A single-statement CTE version is wrong for exactly
+    //      that reason — it keeps its pre-wait snapshot.)
+    //   3. INSERT the keys neither UPDATE returned. They cannot have appeared
+    //      since: whoever creates one needs the lock from step 1.
     //
     // Every SET arm below is copied verbatim from the old conflict arm; the
     // per-item `repo::bump_session` carries the identical arms and the same
@@ -354,88 +462,30 @@ pub async fn bump_sessions(
     .execute(conn)
     .await?;
 
-    let bind_all = |q: diesel::query_builder::BoxedSqlQuery<
-        'static,
-        diesel::pg::Pg,
-        diesel::query_builder::SqlQuery,
-    >| {
-        q.bind::<Array<SqlUuid>, _>(ix.iter().map(|&i| rows[i].app_id).collect::<Vec<_>>())
-            .bind::<Array<Text>, _>(
-                ix.iter()
-                    .map(|&i| rows[i].session_id.clone())
-                    .collect::<Vec<_>>(),
-            )
-            .bind::<Array<Nullable<Text>>, _>(
-                ix.iter()
-                    .map(|&i| rows[i].distinct_id.clone())
-                    .collect::<Vec<_>>(),
-            )
-            .bind::<Array<Nullable<Text>>, _>(
-                ix.iter()
-                    .map(|&i| rows[i].device_key.clone())
-                    .collect::<Vec<_>>(),
-            )
-            .bind::<Array<Timestamptz>, _>(ix.iter().map(|&i| rows[i].first_at).collect::<Vec<_>>())
-            .bind::<Array<Timestamptz>, _>(ix.iter().map(|&i| rows[i].last_at).collect::<Vec<_>>())
-            .bind::<Array<BigInt>, _>(ix.iter().map(|&i| rows[i].events_delta).collect::<Vec<_>>())
-            .bind::<Array<BigInt>, _>(ix.iter().map(|&i| rows[i].errors_delta).collect::<Vec<_>>())
-            .bind::<Array<Jsonb>, _>(
-                ix.iter()
-                    .map(|&i| rows[i].context.clone())
-                    .collect::<Vec<_>>(),
-            )
-            .bind::<Array<Nullable<Text>>, _>(
-                ix.iter()
-                    .map(|&i| rows[i].release.clone())
-                    .collect::<Vec<_>>(),
-            )
-            .bind::<Array<Nullable<SqlUuid>>, _>(
-                ix.iter()
-                    .map(|&i| rows[i].environment_id)
-                    .collect::<Vec<_>>(),
-            )
-            .bind::<Array<Nullable<Text>>, _>(
-                ix.iter().map(|&i| rows[i].ip.clone()).collect::<Vec<_>>(),
-            )
-            .bind::<Array<BigInt>, _>(
-                ix.iter()
-                    .map(|&i| rows[i].unhandled_delta)
-                    .collect::<Vec<_>>(),
-            )
-    };
+    let recent_from = recent_sessions_from();
+    let mut missing = ix;
+    let found: Vec<SessionKeyRow> = update_sessions(rows, &missing, "s.started_at >= $14")
+        .bind::<Timestamptz, _>(recent_from)
+        .get_results(conn)
+        .await?;
+    drop_found(&mut missing, rows, &found);
 
-    const UNNEST: &str =
-        "unnest($1::uuid[], $2::text[], $3::text[], $4::text[], $5::timestamptz[], \
-                     $6::timestamptz[], $7::bigint[], $8::bigint[], $9::jsonb[], $10::text[], \
-                     $11::uuid[], $12::text[], $13::bigint[]) \
-              AS t(app_id, session_id, distinct_id, device_key, first_at, last_at, \
-                   events_delta, errors_delta, context, release, environment_id, ip_address, \
-                   unhandled_delta)";
+    if !missing.is_empty() {
+        conn.batch_execute(KEEP_PLAN).await?;
+        let found: Vec<SessionKeyRow> = KeptPlan(
+            update_sessions(rows, &missing, "s.started_at < $14")
+                .bind::<Timestamptz, _>(recent_from),
+        )
+        .get_results(conn)
+        .await?;
+        conn.batch_execute(PLAN_AS_USUAL).await?;
+        drop_found(&mut missing, rows, &found);
+    }
 
-    bind_all(
-        diesel::sql_query(format!(
-            "UPDATE sessions s SET \
-                last_event_at = GREATEST(s.last_event_at, t.last_at), \
-                started_at = LEAST(s.started_at, t.first_at), \
-                events_count = s.events_count + t.events_delta, \
-                errors_count = s.errors_count + t.errors_delta, \
-                unhandled_errors_count = s.unhandled_errors_count + t.unhandled_delta, \
-                distinct_id = COALESCE(t.distinct_id, s.distinct_id), \
-                device_key = COALESCE(t.device_key, s.device_key), \
-                context = CASE WHEN t.context <> '{{}}'::jsonb THEN t.context ELSE s.context END, \
-                release = COALESCE(t.release, s.release), \
-                environment_id = COALESCE(t.environment_id, s.environment_id), \
-                ip_address = COALESCE(t.ip_address, s.ip_address), \
-                updated_at = now() \
-             FROM {UNNEST} \
-             WHERE s.app_id = t.app_id AND s.session_id = t.session_id"
-        ))
-        .into_boxed(),
-    )
-    .execute(conn)
-    .await?;
-
-    let inserted: Vec<SessionKeyRow> = bind_all(
+    if missing.is_empty() {
+        return Ok(Vec::new());
+    }
+    bind_session_rows(
         diesel::sql_query(format!(
             "INSERT INTO sessions \
                (app_id, session_id, distinct_id, device_key, started_at, last_event_at, \
@@ -444,21 +494,28 @@ pub async fn bump_sessions(
              SELECT t.app_id, t.session_id, t.distinct_id, t.device_key, t.first_at, t.last_at, \
                     t.events_delta, t.errors_delta, t.unhandled_delta, t.context, t.release, \
                     t.environment_id, t.ip_address \
-             FROM {UNNEST} \
-             WHERE NOT EXISTS ( \
-                 SELECT 1 FROM sessions s \
-                 WHERE s.app_id = t.app_id AND s.session_id = t.session_id) \
-             RETURNING app_id, session_id"
+             FROM {SESSION_ROWS}"
         ))
         .into_boxed(),
+        rows,
+        &missing,
     )
-    .get_results(conn)
+    .execute(conn)
     .await?;
 
-    Ok(inserted
+    Ok(missing
         .into_iter()
-        .map(|r| (r.app_id, r.session_id))
+        .map(|i| (rows[i].app_id, rows[i].session_id.clone()))
         .collect())
+}
+
+/// Keep only the bumps in `ix` whose session is not among `found`.
+fn drop_found(ix: &mut Vec<usize>, rows: &[SessionBump], found: &[SessionKeyRow]) {
+    let found: HashSet<(Uuid, &str)> = found
+        .iter()
+        .map(|k| (k.app_id, k.session_id.as_str()))
+        .collect();
+    ix.retain(|&i| !found.contains(&(rows[i].app_id, rows[i].session_id.as_str())));
 }
 
 #[derive(QueryableByName)]

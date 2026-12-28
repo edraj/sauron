@@ -428,22 +428,21 @@ async fn tier_table(
     //    failure here (a full disk refuses CREATE TABLE) must not skip the
     //    drops below, so it is kept and returned at the end like an export
     //    error.
-    let precreated: anyhow::Result<()> = async {
-        let mut b = bucket_bounds(now, gran);
-        for _ in 0..cfg.tier_partition_ahead {
-            repo::create_range_partition(
-                &mut c,
-                t.name,
-                &partition_suffix(b.start),
-                b.start,
-                b.end,
-            )
-            .await?;
-            b = bucket_bounds(b.end, gran);
-        }
-        Ok(())
+    let mut ahead = Vec::new();
+    let mut b = bucket_bounds(now, gran);
+    for _ in 0..cfg.tier_partition_ahead {
+        ahead.push((partition_suffix(b.start), b.start, b.end));
+        b = bucket_bounds(b.end, gran);
     }
-    .await;
+    let precreated: anyhow::Result<()> =
+        match repo::create_range_partitions(&mut c, t.name, &ahead).await {
+            Ok(0) => Ok(()),
+            Ok(created) => {
+                info!(table = t.name, created, "partitions pre-created");
+                Ok(())
+            }
+            Err(e) => Err(e.into()),
+        };
 
     // 2. Eligibility cutoff: partitions whose END <= (now - hot_days) may tier.
     let cutoff = now - chrono::Duration::days(hot_days);
