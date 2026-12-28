@@ -1220,8 +1220,8 @@ pub async fn apply_recomputed_rollup(
         //
         // This branch used to derive all five fields from a bare
         // `count(*) FROM error_events`, and that is a data-loss bug rather than
-        // an imprecision: `sauron-tier` DETACHes and DROPs a partition once it
-        // is exported (`detach_and_drop_partition`), so the hot table holds
+        // an imprecision: `sauron-tier` DROPs a partition once it
+        // is exported (`drop_partition_if_unchanged`), so the hot table holds
         // only the rows inside the retention window. Recomputing from it
         // OVERWRITES `times_seen` with the hot-only count and silently discards
         // every exported occurrence. `issues.times_seen` is the only aggregate

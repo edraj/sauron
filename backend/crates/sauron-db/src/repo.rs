@@ -13812,24 +13812,7 @@ pub async fn count_child_rows(conn: &mut AsyncPgConnection, child: &str) -> Quer
     Ok(row.n)
 }
 
-/// Detach then drop a partition in one transaction. Detach first so the parent
-/// is never briefly missing the range.
-pub async fn detach_and_drop_partition(
-    conn: &mut AsyncPgConnection,
-    table: &str,
-    child: &str,
-) -> QueryResult<()> {
-    // Multiple statements in one command require the SIMPLE query protocol.
-    // diesel-async's `sql_query(...).execute()` uses the EXTENDED protocol, which
-    // rejects "cannot insert multiple commands into a prepared statement".
-    // `batch_execute` (SimpleAsyncConnection) sends the BEGIN/DETACH/DROP/COMMIT
-    // block via the simple protocol; the explicit transaction keeps it atomic.
-    let sql =
-        format!("BEGIN; ALTER TABLE {table} DETACH PARTITION {child}; DROP TABLE {child}; COMMIT;");
-    conn.batch_execute(&sql).await
-}
-
-/// What [`drop_partition_if_unchanged`] did.
+/// What [`drop_partition_if_unchanged`] or [`drop_partition`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropOutcome {
     Dropped,
@@ -13844,35 +13827,61 @@ pub enum DropOutcome {
 
 /// How long the drop waits for its locks before giving up for this cycle.
 ///
-/// `DETACH` needs ACCESS EXCLUSIVE on the parent, and while it WAITS for that
-/// lock every later query on the table queues behind it — ingest included. The
-/// unbounded wait of [`detach_and_drop_partition`] is how a long dashboard
-/// query turns into an ingest stall. Five seconds bounds that; a busy table
-/// just means the partition goes on a later cycle.
+/// The drop needs ACCESS EXCLUSIVE on the parent, and while it WAITS for that
+/// lock every later query on the table queues behind it — ingest included. An
+/// unbounded wait is how a long dashboard query turns into an ingest stall.
+/// Five seconds bounds that; a busy table just means the partition goes on a
+/// later cycle.
 const DROP_LOCK_TIMEOUT: &str = "5s";
 
-/// Detach and drop a partition, but only if it still holds exactly
+/// Lock and drop a partition, but only if it still holds exactly
 /// `expected_rows` once it is locked.
 ///
 /// `expected_rows` is the count at which cold was verified to hold every row
 /// of the partition. Between that check and this drop a late row can still
 /// land — the check runs in DuckDB, seconds earlier, on another connection —
-/// and dropping it would destroy the one copy. So the partition is detached
-/// FIRST, which takes the locks that stop any further write reaching it, and
-/// only then counted. Any difference rolls the whole transaction back, which
-/// re-attaches the partition as though nothing happened.
+/// and dropping it would destroy the one copy. So the parent and the partition
+/// are locked FIRST, which stops any further write reaching it, and only then
+/// is it counted. Any difference rolls the whole transaction back.
 ///
-/// Detach-then-count rather than lock-the-child-then-detach: an insert takes
-/// the parent's lock before the child's, so locking the child first and then
-/// asking for the parent's inverts that order and can deadlock against a late
-/// insert. The cost of the safe order is that the parent stays locked for the
-/// duration of the count — one scan of an old partition, well under a second
-/// at production sizes, and bounded by `statement_timeout` below.
+/// The parent stays locked for the duration of the count — one scan of an old
+/// partition, well under a second at production sizes, and bounded by the
+/// `statement_timeout` in [`drop_attached`].
 pub async fn drop_partition_if_unchanged(
     conn: &mut AsyncPgConnection,
     table: &str,
     child: &str,
     expected_rows: i64,
+) -> QueryResult<DropOutcome> {
+    drop_attached(conn, table, child, Some(expected_rows)).await
+}
+
+/// Lock and drop a partition whatever it holds, for a table whose old rows are
+/// meant to go (`sessions` retention: there is no cold copy to compare with).
+/// Never returns [`DropOutcome::Changed`].
+pub async fn drop_partition(
+    conn: &mut AsyncPgConnection,
+    table: &str,
+    child: &str,
+) -> QueryResult<DropOutcome> {
+    drop_attached(conn, table, child, None).await
+}
+
+/// The one way a partition is dropped. Two rules keep it from deadlocking with
+/// ingest:
+///
+/// * Parent before child, the order an insert takes them in.
+/// * The partition is dropped while still ATTACHED. `DETACH PARTITION` turns
+///   its inherited foreign keys into standalone ones, with triggers on the
+///   referenced tables, and the DROP then needs ACCESS EXCLUSIVE on `apps`,
+///   `issues` and the rest while already holding the parent. An ingest batch
+///   takes those in the opposite order. Dropped attached, the partition needs
+///   no lock on them at all.
+async fn drop_attached(
+    conn: &mut AsyncPgConnection,
+    table: &str,
+    child: &str,
+    expected_rows: Option<i64>,
 ) -> QueryResult<DropOutcome> {
     // `table` and `child` are internal relation names derived from our own
     // partition suffix, never user input — same as `count_child_rows`.
@@ -13882,13 +13891,15 @@ pub async fn drop_partition_if_unchanged(
             "SET LOCAL lock_timeout = '{DROP_LOCK_TIMEOUT}'; SET LOCAL statement_timeout = '60s';"
         ))
         .await?;
-        conn.batch_execute(&format!("ALTER TABLE {table} DETACH PARTITION {child}"))
-            .await?;
-        let row: CountRow = diesel::sql_query(format!("SELECT count(*)::bigint AS n FROM {child}"))
-            .get_result(conn)
-            .await?;
-        if row.n != expected_rows {
-            return Ok(DropOutcome::Changed { rows: row.n });
+        conn.batch_execute(&format!(
+            "LOCK TABLE ONLY {table}, ONLY {child} IN ACCESS EXCLUSIVE MODE"
+        ))
+        .await?;
+        if let Some(expected) = expected_rows {
+            let rows = count_child_rows(conn, child).await?;
+            if rows != expected {
+                return Ok(DropOutcome::Changed { rows });
+            }
         }
         conn.batch_execute(&format!("DROP TABLE {child}")).await?;
         Ok(DropOutcome::Dropped)

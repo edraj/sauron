@@ -1126,7 +1126,10 @@ const DEADLOCK_RETRIES: usize = 3;
 
 /// Whether an error is a deadlock (or a serialization failure), i.e. one that
 /// re-running is expected to clear.
-fn is_deadlock(e: &diesel::result::Error) -> bool {
+///
+/// The deadlock is matched on its message: diesel-async maps only 40001 to
+/// `SerializationFailure`, so 40P01 arrives as `Unknown`.
+pub fn is_deadlock(e: &diesel::result::Error) -> bool {
     match e {
         diesel::result::Error::DatabaseError(kind, info) => {
             matches!(

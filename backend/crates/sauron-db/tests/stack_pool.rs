@@ -10,7 +10,7 @@ mod common;
 use chrono::Utc;
 use common::TestDb;
 use diesel::sql_types::{BigInt, Text, Uuid as SqlUuid};
-use diesel_async::RunQueryDsl;
+use diesel_async::{RunQueryDsl, SimpleAsyncConnection};
 use sauron_db::models::NewErrorEvent;
 use sauron_db::scope::{EnvFilter, ReadScope};
 use sauron_db::{batch, repo, stack_pool};
@@ -333,6 +333,74 @@ async fn sweep_reclaims_a_blob_only_after_its_last_reference_is_gone() {
             .unwrap(),
         1,
         "the last reference is gone; the sweep must reclaim the blob"
+    );
+    db.cleanup().await;
+}
+
+/// The sweep must probe the hash index per blob, never read the events.
+///
+/// Nothing ANALYZEs the partitioned parent (autovacuum skips parents), so the
+/// planner guesses how many blobs are referenced and, on production's shape,
+/// chose a hash join over every partition: seconds per run for a table of
+/// ~1,500 blobs. Asserted on the rows Postgres says it read sequentially, so
+/// it covers the statement the function really sends, as it really sends it.
+#[tokio::test]
+async fn sweep_does_not_read_every_event() {
+    pooling_on();
+    let Some(db) = TestDb::setup().await else {
+        return;
+    };
+    let ids = db.seed_two_envs().await;
+    let mut c = db.conn().await;
+    let issue = seed_issue(&mut c, ids.app_id).await;
+
+    // 400 blobs past the grace age. Blob 400 is the only one no event uses.
+    diesel::sql_query(
+        "INSERT INTO error_stack_blobs (sha256, content, created_at) \
+         SELECT sha256(i::text::bytea), '[]'::jsonb, now() - interval '3 days' \
+           FROM generate_series(1, 400) i",
+    )
+    .execute(&mut c)
+    .await
+    .unwrap();
+    diesel::sql_query(
+        "INSERT INTO error_events (app_id, issue_id, fingerprint, stacktrace_sha256, occurred_at) \
+         SELECT $1, $2, 'fp-sweep', sha256((1 + i % 399)::text::bytea), now() \
+           FROM generate_series(1, 20000) i",
+    )
+    .bind::<SqlUuid, _>(ids.app_id)
+    .bind::<SqlUuid, _>(issue)
+    .execute(&mut c)
+    .await
+    .unwrap();
+    // Statistics on the leaves only, as autovacuum leaves them.
+    c.batch_execute(
+        "DO $$ DECLARE r regclass; BEGIN \
+           FOR r IN SELECT inhrelid::regclass FROM pg_inherits \
+                     WHERE inhparent = 'error_events'::regclass \
+           LOOP EXECUTE format('ANALYZE %s', r); END LOOP; END $$; \
+         ANALYZE error_stack_blobs;",
+    )
+    .await
+    .unwrap();
+
+    const SEQ_ROWS: &str = "SELECT COALESCE(sum(s.seq_tup_read), 0)::bigint AS n \
+         FROM pg_stat_user_tables s JOIN pg_inherits i ON i.inhrelid = s.relid \
+         WHERE i.inhparent = 'error_events'::regclass";
+    const FLUSH: &str = "SELECT pg_stat_force_next_flush()";
+    c.batch_execute(FLUSH).await.unwrap();
+    let before = count(&mut c, SEQ_ROWS).await;
+    let swept = stack_pool::sweep_orphan_stack_blobs(&mut c, 24)
+        .await
+        .unwrap();
+    c.batch_execute(FLUSH).await.unwrap();
+    let read = count(&mut c, SEQ_ROWS).await - before;
+
+    assert_eq!(swept, 1, "exactly the one unreferenced blob");
+    assert_eq!(
+        read, 0,
+        "the sweep read {read} event rows sequentially; it must probe \
+         error_events_stack_sha_idx once per blob instead"
     );
     db.cleanup().await;
 }

@@ -32,6 +32,7 @@ use super::{
     SRC_ISSUE_STATS, SRC_SESSIONS, SRC_TRANSACTIONS,
 };
 use crate::batch::release_key;
+use crate::repo::DropOutcome;
 use crate::sketch::{Hll, LatencyHistogram};
 
 /// The synthetic screen-view event the mobile SDKs emit.
@@ -1608,6 +1609,10 @@ pub async fn sessions_dropped_floor(
 /// not assumed, because a stopped fold is exactly the state in which
 /// partitions keep aging while rollups fall behind. Returns partitions
 /// dropped.
+///
+/// Stops at the first partition it cannot lock, and leaves the rest to the
+/// next pass: `dropped_thru` says everything before it is gone, so a later day
+/// must not be dropped past one that is still there.
 pub async fn enforce_session_retention(
     conn: &mut AsyncPgConnection,
     retention_days: i64,
@@ -1636,7 +1641,13 @@ pub async fn enforce_session_retention(
             );
             continue;
         }
-        crate::repo::detach_and_drop_partition(conn, "sessions", &child).await?;
+        if crate::repo::drop_partition(conn, "sessions", &child).await? != DropOutcome::Dropped {
+            tracing::warn!(
+                partition = %child,
+                "session retention: sessions is busy; drop deferred to the next pass"
+            );
+            break;
+        }
         crate::repo::advance_watermark(conn, "sessions", end).await?;
         crate::repo::set_dropped_thru(conn, "sessions", end).await?;
         dropped += 1;
