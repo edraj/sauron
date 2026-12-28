@@ -8,7 +8,7 @@
 %bcond_with prebuilt
 
 Name:           sauron
-Version:        1.11.1
+Version:        1.11.2
 Release:        1%{?dist}
 Summary:        Unified error reporting and product analytics platform
 
@@ -364,6 +364,14 @@ fi
 %{_bindir}/sauron-symcli
 
 %changelog
+* Mon Dec 28 2026 Soheyb Merah <merah.soheyb@gmail.com> - 1.11.2-1
+- Faster ingest: writing sessions made Postgres plan a lookup over every day of
+  sessions kept, on every batch. It now looks first at sessions started since
+  yesterday, and reuses one plan for the older ones.
+- Fixed: creating the partitions for the coming days could deadlock with
+  ingest, and could hold it up behind a long query. It now takes its locks in
+  the same order as ingest and gives up on a busy table until the next pass.
+
 * Mon Dec 28 2026 Soheyb Merah <merah.soheyb@gmail.com> - 1.11.1-1
 - Fixed: dropping an old day's partition could deadlock with ingest, because
   detaching it first also locked apps, issues and other tables. Partitions are

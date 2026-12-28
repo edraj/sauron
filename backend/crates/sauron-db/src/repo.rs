@@ -16,6 +16,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use uuid::Uuid;
 
+use crate::kept_plan::{KeptPlan, KEEP_PLAN};
 use crate::models::*;
 use crate::query_plan::{Frag, PlanError};
 use crate::schema::*;
@@ -7270,10 +7271,10 @@ pub async fn bump_session(
     // unique the old ON CONFLICT targeted — see `batch::bump_sessions` for the
     // full account. This is its single-row twin: SAME advisory key derivation
     // (so the two ingest paths serialize against each other), same SET arms,
-    // and it owns a transaction because the xact-scoped lock must span all
-    // three statements — its one production caller (`process::rollup`) runs in
-    // autocommit. Do not call this from inside an open transaction: the COMMIT
-    // below would commit the caller's.
+    // same recent-then-older lookup. It owns a transaction because the
+    // xact-scoped lock must span all its statements — its one production caller
+    // (`process::rollup`) runs in autocommit. Do not call this from inside an
+    // open transaction: the COMMIT below would commit the caller's.
     use diesel_async::SimpleAsyncConnection;
     conn.batch_execute("BEGIN").await?;
     let out: QueryResult<bool> = async {
@@ -7284,36 +7285,44 @@ pub async fn bump_session(
         .bind::<Text, _>(session_id)
         .execute(conn)
         .await?;
-        let updated = diesel::sql_query(
-            "UPDATE sessions SET \
-                last_event_at = GREATEST(sessions.last_event_at, $3), \
-                started_at = LEAST(sessions.started_at, $3), \
-                events_count = events_count + $4, \
-                errors_count = errors_count + $5, \
-                unhandled_errors_count = unhandled_errors_count + $6, \
-                distinct_id = COALESCE($7, sessions.distinct_id), \
-                device_key = COALESCE($8, sessions.device_key), \
-                context = CASE WHEN $9::jsonb <> '{}'::jsonb THEN $9 ELSE sessions.context END, \
-                release = COALESCE($10, sessions.release), \
-                environment_id = COALESCE($11, sessions.environment_id), \
-                ip_address = COALESCE($12, sessions.ip_address), \
-                updated_at = now() \
-             WHERE app_id = $1 AND session_id = $2",
-        )
-        .bind::<SqlUuid, _>(app_id)
-        .bind::<Text, _>(session_id)
-        .bind::<Timestamptz, _>(at)
-        .bind::<BigInt, _>(events_delta)
-        .bind::<BigInt, _>(errors_delta)
-        .bind::<BigInt, _>(unhandled_delta)
-        .bind::<Nullable<Text>, _>(distinct_id)
-        .bind::<Nullable<Text>, _>(device_key)
-        .bind::<Jsonb, _>(context.clone())
-        .bind::<Nullable<Text>, _>(release)
-        .bind::<Nullable<SqlUuid>, _>(environment_id)
-        .bind::<Nullable<Text>, _>(ip)
-        .execute(conn)
-        .await?;
+        let recent_from = crate::batch::recent_sessions_from();
+        let update = |within: &str| {
+            diesel::sql_query(format!(
+                "UPDATE sessions SET \
+                    last_event_at = GREATEST(sessions.last_event_at, $3), \
+                    started_at = LEAST(sessions.started_at, $3), \
+                    events_count = events_count + $4, \
+                    errors_count = errors_count + $5, \
+                    unhandled_errors_count = unhandled_errors_count + $6, \
+                    distinct_id = COALESCE($7, sessions.distinct_id), \
+                    device_key = COALESCE($8, sessions.device_key), \
+                    context = CASE WHEN $9::jsonb <> '{{}}'::jsonb THEN $9 ELSE sessions.context END, \
+                    release = COALESCE($10, sessions.release), \
+                    environment_id = COALESCE($11, sessions.environment_id), \
+                    ip_address = COALESCE($12, sessions.ip_address), \
+                    updated_at = now() \
+                 WHERE app_id = $1 AND session_id = $2 AND {within}"
+            ))
+            .bind::<SqlUuid, _>(app_id)
+            .bind::<Text, _>(session_id)
+            .bind::<Timestamptz, _>(at)
+            .bind::<BigInt, _>(events_delta)
+            .bind::<BigInt, _>(errors_delta)
+            .bind::<BigInt, _>(unhandled_delta)
+            .bind::<Nullable<Text>, _>(distinct_id)
+            .bind::<Nullable<Text>, _>(device_key)
+            .bind::<Jsonb, _>(context.clone())
+            .bind::<Nullable<Text>, _>(release)
+            .bind::<Nullable<SqlUuid>, _>(environment_id)
+            .bind::<Nullable<Text>, _>(ip)
+            .bind::<Timestamptz, _>(recent_from)
+        };
+        let mut updated = update("started_at >= $13").execute(conn).await?;
+        if updated == 0 {
+            // Nothing after this in the transaction minds the setting.
+            conn.batch_execute(KEEP_PLAN).await?;
+            updated = KeptPlan(update("started_at < $13")).execute(conn).await?;
+        }
         if updated > 0 {
             return Ok(false);
         }
@@ -13706,11 +13715,106 @@ pub async fn get_restore_job(
 // Partition maintenance
 // ===========================================================================
 
+/// How long partition maintenance waits for a lock before giving up for this
+/// pass.
+///
+/// Creating or dropping a partition needs ACCESS EXCLUSIVE on the parent, and
+/// while it WAITS for that lock every later query on the table queues behind it
+/// — ingest included. An unbounded wait is how a long dashboard query turns
+/// into an ingest stall. Five seconds bounds that; a busy table just means the
+/// partition is made, or goes, on a later pass.
+const PARTITION_LOCK_TIMEOUT: &str = "5s";
+
+/// The CHECK [`create_range_partition`] puts on a DEFAULT partition while it
+/// creates a day. One fixed name per table, so a check left behind by a killed
+/// worker is cleared by the next create, whichever day that one is for.
+pub const PRECREATE_CHECK: &str = "partition_precreate_check";
+
+/// How far ahead a day must start for [`create_range_partition`] to put
+/// [`PRECREATE_CHECK`] on the DEFAULT partition, which refuses rows for that
+/// day while it is there. Ingest clamps device clocks to 15 minutes ahead, so
+/// no row can be refused; the rest of the day is room for later passes to clear
+/// a check whose removal found the table busy.
+const PRECREATE_CHECK_LEAD: chrono::Duration = chrono::Duration::days(1);
+
+/// What [`create_range_partition`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateOutcome {
+    Created,
+    /// It was there already. No lock was taken.
+    Exists,
+    /// The locks were not granted within the timeout. Nothing was created.
+    LockBusy,
+}
+
+/// Autovacuum settings for a new partition of `table`: see
+/// [`create_range_partition`] for the event tables. `sessions` rows are updated
+/// for as long as the session lasts, so its threshold is higher — the settings
+/// migration 73 gave the partitions it made.
+fn leaf_storage(table: &str) -> &'static str {
+    match table {
+        "sessions" => {
+            "autovacuum_vacuum_scale_factor = 0.0, autovacuum_vacuum_threshold = 5000, \
+             autovacuum_analyze_scale_factor = 0.0, autovacuum_analyze_threshold = 5000"
+        }
+        _ => "autovacuum_vacuum_scale_factor = 0.0, autovacuum_vacuum_threshold = 20",
+    }
+}
+
+#[derive(diesel::QueryableByName)]
+struct ParentRow {
+    #[diesel(sql_type = diesel::sql_types::Bool)]
+    child_exists: bool,
+    #[diesel(sql_type = Text)]
+    key: String,
+    #[diesel(sql_type = Nullable<Text>)]
+    default_child: Option<String>,
+    #[diesel(sql_type = Array<Text>)]
+    referenced: Vec<String>,
+}
+
+/// Run DDL in a transaction of its own that gives up on a lock after
+/// [`PARTITION_LOCK_TIMEOUT`]. `false` means it gave up and changed nothing.
+async fn ddl_unless_busy(conn: &mut AsyncPgConnection, ddl: &str) -> QueryResult<bool> {
+    let out = conn
+        .batch_execute(&format!(
+            "BEGIN; SET LOCAL lock_timeout = '{PARTITION_LOCK_TIMEOUT}'; {ddl}; COMMIT;"
+        ))
+        .await;
+    match out {
+        Ok(()) => Ok(true),
+        Err(e) => {
+            let _ = conn.batch_execute("ROLLBACK").await;
+            if is_lock_timeout(&e) {
+                Ok(false)
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
 /// Create a range partition if it does not already exist. `table`/`suffix` are
 /// internal identifiers (never user input); timestamps are formatted as ISO
 /// literals because partition bounds cannot be bound parameters in DDL.
 ///
-/// Every new leaf carries the SAME autovacuum tuning migration
+/// A bare `CREATE TABLE … PARTITION OF` takes ACCESS EXCLUSIVE on the parent,
+/// then reads the whole DEFAULT partition to prove it holds no row of the new
+/// range, then locks every table the foreign keys reference. Three rules keep
+/// that from fighting ingest:
+///
+/// * The referenced tables are locked FIRST. An ingest batch writes
+///   `error_stack_blobs` and then the event pointing at it; a create holding
+///   the event table while asking for `error_stack_blobs` deadlocks with it.
+/// * The DEFAULT partition is proven empty for the range BEFORE the parent is
+///   locked. `VALIDATE CONSTRAINT` blocks neither reads nor writes, and with
+///   the validated check in place Postgres skips its own read. Only for a range
+///   at least [`PRECREATE_CHECK_LEAD`] ahead; a nearer one, which exists only
+///   on a fresh install or after the worker was down for days, is read under
+///   the lock.
+/// * No lock is waited for longer than [`PARTITION_LOCK_TIMEOUT`].
+///
+/// Every new leaf of an event table carries the SAME autovacuum tuning migration
 /// `2026-08-13-000060` applied, one time, to every partition that existed
 /// before it — `(autovacuum_vacuum_scale_factor = 0.0,
 /// autovacuum_vacuum_threshold = 20)`. See that migration's comment for the
@@ -13759,18 +13863,143 @@ pub async fn create_range_partition(
     suffix: &str,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
-) -> QueryResult<()> {
-    let sql = format!(
-        "CREATE TABLE IF NOT EXISTS {table}_{suffix} PARTITION OF {table} \
-         FOR VALUES FROM ('{start}') TO ('{end}') \
-         WITH (autovacuum_vacuum_scale_factor = 0.0, autovacuum_vacuum_threshold = 20)",
-        table = table,
-        suffix = suffix,
-        start = start.to_rfc3339(),
-        end = end.to_rfc3339(),
-    );
-    diesel::sql_query(sql).execute(conn).await?;
-    Ok(())
+) -> QueryResult<CreateOutcome> {
+    let child = format!("{table}_{suffix}");
+    // By oid: a table is created after the ones it references, so this is the
+    // order anything that writes several of them (an app, then its
+    // environments) takes them in.
+    let parent: ParentRow = diesel::sql_query(
+        "SELECT to_regclass($2) IS NOT NULL AS child_exists, \
+                a.attname::text AS key, \
+                NULLIF(p.partdefid, 0)::regclass::text AS default_child, \
+                ARRAY(SELECT r.oid::regclass::text FROM pg_class r \
+                       WHERE r.oid IN (SELECT f.confrelid FROM pg_constraint f \
+                                        WHERE f.contype = 'f' AND f.conrelid = p.partrelid) \
+                       ORDER BY r.oid) AS referenced \
+         FROM pg_partitioned_table p \
+         JOIN pg_attribute a ON a.attrelid = p.partrelid AND a.attnum = p.partattrs[0] \
+         WHERE p.partrelid = to_regclass($1)",
+    )
+    .bind::<Text, _>(table)
+    .bind::<Text, _>(&child)
+    .get_result(conn)
+    .await?;
+    if parent.child_exists {
+        return Ok(CreateOutcome::Exists);
+    }
+    let (from, to) = (start.to_rfc3339(), end.to_rfc3339());
+
+    // The default partition to clear the check from if the create fails.
+    let mut checked = None;
+    if let Some(default) = parent.default_child.as_deref() {
+        if start >= Utc::now() + PRECREATE_CHECK_LEAD {
+            let key = &parent.key;
+            if !ddl_unless_busy(
+                conn,
+                &format!(
+                    "ALTER TABLE {default} DROP CONSTRAINT IF EXISTS {PRECREATE_CHECK}, \
+                     ADD CONSTRAINT {PRECREATE_CHECK} \
+                     CHECK ({key} < '{from}' OR {key} >= '{to}') NOT VALID"
+                ),
+            )
+            .await?
+            {
+                return Ok(CreateOutcome::LockBusy);
+            }
+            checked = Some(default);
+        }
+    }
+
+    let created: QueryResult<bool> = async {
+        if let Some(default) = checked {
+            let validate = format!("ALTER TABLE {default} VALIDATE CONSTRAINT {PRECREATE_CHECK}");
+            if !ddl_unless_busy(conn, &validate).await? {
+                return Ok(false);
+            }
+        }
+        let mut ddl = String::new();
+        if !parent.referenced.is_empty() {
+            ddl += &format!(
+                "LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE; ",
+                parent.referenced.join(", ")
+            );
+        }
+        // IF NOT EXISTS: another process may have made it since the look above.
+        ddl += &format!(
+            "CREATE TABLE IF NOT EXISTS {child} PARTITION OF {table} \
+             FOR VALUES FROM ('{from}') TO ('{to}') WITH ({})",
+            leaf_storage(table)
+        );
+        if let Some(default) = parent.default_child.as_deref() {
+            ddl += &format!("; ALTER TABLE {default} DROP CONSTRAINT IF EXISTS {PRECREATE_CHECK}");
+        }
+        ddl_unless_busy(conn, &ddl).await
+    }
+    .await;
+
+    if let (Ok(false) | Err(_), Some(default)) = (&created, checked) {
+        let clear = format!("ALTER TABLE {default} DROP CONSTRAINT IF EXISTS {PRECREATE_CHECK}");
+        match ddl_unless_busy(conn, &clear).await {
+            Ok(true) => {}
+            Ok(false) => tracing::warn!(
+                table = %default,
+                "partition pre-check not removed, the table is busy; the next create removes it"
+            ),
+            Err(error) => tracing::warn!(
+                table = %default, %error,
+                "partition pre-check not removed; the next create removes it"
+            ),
+        }
+    }
+    Ok(if created? {
+        CreateOutcome::Created
+    } else {
+        CreateOutcome::LockBusy
+    })
+}
+
+/// Create the partitions of `table` that are missing, given as (suffix, start,
+/// end) in time order. Returns how many were made.
+///
+/// A range that fails does not stop the ones after it, and the first error is
+/// returned at the end. The usual failure is a day whose rows are already in
+/// the DEFAULT partition, because nothing had created it in time. Stopping
+/// there would leave the next day without a partition too, and the one after
+/// it, for good.
+///
+/// A busy table does stop the pass: every further try could hold ingest up for
+/// another [`PARTITION_LOCK_TIMEOUT`].
+pub async fn create_range_partitions(
+    conn: &mut AsyncPgConnection,
+    table: &str,
+    ranges: &[(String, DateTime<Utc>, DateTime<Utc>)],
+) -> QueryResult<usize> {
+    let mut made = 0usize;
+    let mut first_error = None;
+    for (suffix, start, end) in ranges {
+        match create_range_partition(conn, table, suffix, *start, *end).await {
+            Ok(CreateOutcome::Created) => made += 1,
+            Ok(CreateOutcome::Exists) => {}
+            Ok(CreateOutcome::LockBusy) => {
+                tracing::warn!(
+                    partition = %format!("{table}_{suffix}"),
+                    "table is busy; partition pre-create deferred to the next pass"
+                );
+                break;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    partition = %format!("{table}_{suffix}"), %error,
+                    "partition pre-create failed"
+                );
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    match first_error {
+        Some(e) => Err(e),
+        None => Ok(made),
+    }
 }
 
 #[derive(diesel::QueryableByName)]
@@ -13824,15 +14053,6 @@ pub enum DropOutcome {
     /// The locks were not granted within the timeout. Nothing was dropped.
     LockBusy,
 }
-
-/// How long the drop waits for its locks before giving up for this cycle.
-///
-/// The drop needs ACCESS EXCLUSIVE on the parent, and while it WAITS for that
-/// lock every later query on the table queues behind it — ingest included. An
-/// unbounded wait is how a long dashboard query turns into an ingest stall.
-/// Five seconds bounds that; a busy table just means the partition goes on a
-/// later cycle.
-const DROP_LOCK_TIMEOUT: &str = "5s";
 
 /// Lock and drop a partition, but only if it still holds exactly
 /// `expected_rows` once it is locked.
@@ -13888,7 +14108,7 @@ async fn drop_attached(
     conn.batch_execute("BEGIN").await?;
     let out: QueryResult<DropOutcome> = async {
         conn.batch_execute(&format!(
-            "SET LOCAL lock_timeout = '{DROP_LOCK_TIMEOUT}'; SET LOCAL statement_timeout = '60s';"
+            "SET LOCAL lock_timeout = '{PARTITION_LOCK_TIMEOUT}'; SET LOCAL statement_timeout = '60s';"
         ))
         .await?;
         conn.batch_execute(&format!(

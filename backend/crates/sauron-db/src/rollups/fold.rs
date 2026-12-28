@@ -1558,31 +1558,16 @@ pub fn drift_source(desc: &str) -> Option<&str> {
 /// process, so it owns them. Idempotent; the DEFAULT partition is the net for
 /// anything that outruns it.
 pub async fn ensure_session_partitions(conn: &mut AsyncPgConnection) -> diesel::QueryResult<usize> {
-    let mut made = 0usize;
     let today = Utc::now().date_naive();
-    for off in 0..=7 {
-        let d = today + Duration::days(off);
-        let name = format!("sessions_{}", d.format("%Y_%m_%d"));
-        let exists: CountRow =
-            diesel::sql_query("SELECT count(*)::bigint AS n FROM pg_class WHERE relname = $1")
-                .bind::<Text, _>(name.clone())
-                .get_result(conn)
-                .await?;
-        if exists.n > 0 {
-            continue;
-        }
-        let lo = format!("{d} 00:00:00+00");
-        let hi = format!("{} 00:00:00+00", d + Duration::days(1));
-        diesel::sql_query(format!(
-            "CREATE TABLE {name} PARTITION OF sessions FOR VALUES FROM ('{lo}') TO ('{hi}') \
-             WITH (autovacuum_vacuum_scale_factor = 0.0, autovacuum_vacuum_threshold = 5000, \
-             autovacuum_analyze_scale_factor = 0.0, autovacuum_analyze_threshold = 5000)",
-        ))
-        .execute(conn)
-        .await?;
-        made += 1;
-    }
-    Ok(made)
+    let ranges: Vec<_> = (0..=7)
+        .map(|off| {
+            let d = today + Duration::days(off);
+            let start = d.and_hms_opt(0, 0, 0).expect("valid").and_utc();
+            let suffix = d.format("%Y_%m_%d").to_string();
+            (suffix, start, start + Duration::days(1))
+        })
+        .collect();
+    crate::repo::create_range_partitions(conn, "sessions", &ranges).await
 }
 
 /// `tiering_state.dropped_thru` for `sessions`: the boundary below which raw
