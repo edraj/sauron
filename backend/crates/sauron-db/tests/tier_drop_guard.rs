@@ -115,10 +115,10 @@ async fn a_partition_that_gained_a_row_after_the_check_is_kept_intact() {
         .expect("drop");
     assert_eq!(out, DropOutcome::Changed { rows: 26 });
     // Rolled back, not half-done: still attached, and every row still reachable
-    // through the parent — a detached-but-kept child would hide them from reads.
+    // through the parent — a detached child would hide them from reads.
     assert!(
         is_attached(&mut conn, &parent, &child).await,
-        "must be re-attached"
+        "must still be attached"
     );
     assert_eq!(
         scalar(
@@ -136,7 +136,7 @@ async fn a_partition_that_gained_a_row_after_the_check_is_kept_intact() {
 }
 
 /// A long reader on the parent must make the drop give up, not queue: while
-/// `DETACH` waits for ACCESS EXCLUSIVE, every later query on the table queues
+/// it waits for ACCESS EXCLUSIVE, every later query on the table queues
 /// behind it, ingest included.
 #[tokio::test]
 async fn a_busy_table_is_left_alone_rather_than_waited_on() {
@@ -174,5 +174,57 @@ async fn a_busy_table_is_left_alone_rather_than_waited_on() {
     conn.batch_execute(&format!("DROP TABLE {parent}"))
         .await
         .unwrap();
+    db.cleanup().await;
+}
+
+/// Dropping a partition must need no lock on the tables it REFERENCES.
+///
+/// `ALTER TABLE … DETACH PARTITION` turns the child's inherited foreign keys
+/// into standalone ones, with triggers on `apps`, `issues` and the rest, so a
+/// DROP after it takes ACCESS EXCLUSIVE on every one of them while already
+/// holding the parent. An ingest batch holds those tables from its first
+/// insert and then asks for the next event table: a deadlock, 24 times in one
+/// day on a production host. Runs on the real tables, so a foreign key added
+/// later is covered too.
+#[tokio::test]
+async fn a_drop_does_not_wait_for_a_batch_holding_the_referenced_tables() {
+    let Some(db) = TestDb::setup().await else {
+        return;
+    };
+    let mut conn = db.conn().await;
+
+    const PARENTS: [&str; 3] = ["error_events", "analytics_events", "transactions"];
+    for parent in PARENTS {
+        repo::create_range_partition(
+            &mut conn,
+            parent,
+            "2025_01_01",
+            "2025-01-01T00:00:00Z".parse().unwrap(),
+            "2025-01-02T00:00:00Z".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+
+    // What an open ingest transaction holds on the referenced tables.
+    let mut writer = db.extra_conn().await;
+    writer
+        .batch_execute(
+            "BEGIN; LOCK TABLE apps, app_environments, issues, error_stack_blobs \
+             IN ROW EXCLUSIVE MODE;",
+        )
+        .await
+        .unwrap();
+
+    for parent in PARENTS {
+        let child = format!("{parent}_2025_01_01");
+        let out = repo::drop_partition_if_unchanged(&mut conn, parent, &child, 0)
+            .await
+            .expect("drop");
+        assert_eq!(out, DropOutcome::Dropped, "{parent}");
+        assert!(!exists(&mut conn, &child).await, "{child} must be gone");
+    }
+
+    writer.batch_execute("ROLLBACK").await.unwrap();
     db.cleanup().await;
 }

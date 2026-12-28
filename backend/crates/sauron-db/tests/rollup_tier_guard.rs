@@ -14,7 +14,7 @@ mod common;
 use chrono::{Duration, Utc};
 use common::TestDb;
 use diesel::sql_types::{BigInt, Date, Text, Timestamptz, Uuid as SqlUuid};
-use diesel_async::RunQueryDsl;
+use diesel_async::{RunQueryDsl, SimpleAsyncConnection};
 use sauron_db::repo;
 use sauron_db::rollups::fold;
 use uuid::Uuid;
@@ -79,7 +79,7 @@ async fn sweep_skips_days_dropped_to_cold_tier() {
 
     // Simulate the tier: the day's raw rows leave Postgres, and
     // `tiering_state.dropped_thru` records the boundary — exactly what
-    // `sauron-tier` writes after `detach_and_drop_partition`.
+    // `sauron-tier` writes after dropping a partition.
     diesel::sql_query("DELETE FROM analytics_events WHERE app_id = $1")
         .bind::<SqlUuid, _>(app.id)
         .execute(&mut conn)
@@ -272,5 +272,109 @@ async fn session_retention_drops_partitions_and_spares_rollups() {
         "without the boundary the stray must wipe the day (proves the clamp)"
     );
 
+    db.cleanup().await;
+}
+
+/// Two empty `sessions` partitions, 41 and 40 days old, already folded: both
+/// are due under a 30-day retention.
+async fn two_expired_session_partitions(conn: &mut sauron_db::PgConn) -> [String; 2] {
+    let mut parts = [String::new(), String::new()];
+    for (part, days) in parts.iter_mut().zip([41, 40]) {
+        let day = Utc::now().date_naive() - Duration::days(days);
+        *part = format!("sessions_{}", day.format("%Y_%m_%d"));
+        conn.batch_execute(&format!(
+            "CREATE TABLE {part} PARTITION OF sessions \
+             FOR VALUES FROM ('{day} 00:00+00') TO ('{} 00:00+00')",
+            day + Duration::days(1)
+        ))
+        .await
+        .expect("create old sessions partition");
+    }
+    fold::recompute_sessions(conn, None)
+        .await
+        .expect("recompute");
+    parts
+}
+
+async fn surviving(conn: &mut sauron_db::PgConn, parts: &[String]) -> i64 {
+    let r: SumRow =
+        diesel::sql_query("SELECT count(*)::bigint AS n FROM pg_class WHERE relname = ANY($1)")
+            .bind::<diesel::sql_types::Array<Text>, _>(parts)
+            .get_result(conn)
+            .await
+            .expect("pg_class probe");
+    r.n
+}
+
+/// Same rule as the tier worker's drop: an open ingest batch holds `apps`
+/// (every event insert checks the foreign key), and a retention drop that
+/// needs `apps` too, while holding `sessions`, deadlocks with it.
+#[tokio::test]
+async fn session_retention_does_not_wait_for_a_batch_holding_apps() {
+    let Some(db) = TestDb::setup().await else {
+        return;
+    };
+    let mut conn = db.conn().await;
+    let parts = two_expired_session_partitions(&mut conn).await;
+
+    let mut writer = db.extra_conn().await;
+    writer
+        .batch_execute("BEGIN; LOCK TABLE apps IN ROW EXCLUSIVE MODE;")
+        .await
+        .unwrap();
+
+    let dropped = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        fold::enforce_session_retention(&mut conn, 30),
+    )
+    .await
+    .expect("retention must not wait on a lock over `apps`")
+    .expect("enforce retention");
+    assert_eq!(dropped, 2);
+    assert_eq!(surviving(&mut conn, &parts).await, 0);
+
+    writer.batch_execute("ROLLBACK").await.unwrap();
+    db.cleanup().await;
+}
+
+/// While the drop waits for `sessions`, every later query on it queues behind,
+/// ingest included. So a long reader must make this pass give up, record
+/// nothing as dropped, and leave the connection usable; the next pass drops.
+#[tokio::test]
+async fn session_retention_gives_up_on_a_busy_table_and_resumes_next_pass() {
+    let Some(db) = TestDb::setup().await else {
+        return;
+    };
+    let mut conn = db.conn().await;
+    let parts = two_expired_session_partitions(&mut conn).await;
+
+    let mut reader = db.extra_conn().await;
+    reader
+        .batch_execute("BEGIN; SELECT count(*) FROM sessions;")
+        .await
+        .unwrap();
+
+    // One lock timeout (5 s), not one per expired partition.
+    let dropped = tokio::time::timeout(
+        std::time::Duration::from_secs(9),
+        fold::enforce_session_retention(&mut conn, 30),
+    )
+    .await
+    .expect("must give up on its own lock timeout, once")
+    .expect("a busy table is not an error");
+    assert_eq!(dropped, 0);
+    assert_eq!(surviving(&mut conn, &parts).await, 2, "nothing dropped");
+    assert_eq!(
+        fold::sessions_dropped_floor(&mut conn).await.unwrap(),
+        None,
+        "a day still in Postgres must not be recorded as dropped"
+    );
+
+    reader.batch_execute("ROLLBACK").await.unwrap();
+    let dropped = fold::enforce_session_retention(&mut conn, 30)
+        .await
+        .expect("next pass");
+    assert_eq!(dropped, 2);
+    assert_eq!(surviving(&mut conn, &parts).await, 0);
     db.cleanup().await;
 }

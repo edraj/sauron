@@ -8,7 +8,7 @@
 %bcond_with prebuilt
 
 Name:           sauron
-Version:        1.11.0
+Version:        1.11.1
 Release:        1%{?dist}
 Summary:        Unified error reporting and product analytics platform
 
@@ -364,6 +364,16 @@ fi
 %{_bindir}/sauron-symcli
 
 %changelog
+* Mon Dec 28 2026 Soheyb Merah <merah.soheyb@gmail.com> - 1.11.1-1
+- Fixed: dropping an old day's partition could deadlock with ingest, because
+  detaching it first also locked apps, issues and other tables. Partitions are
+  now dropped while attached. Session retention does the same, and gives up
+  after 5 seconds when the table is busy instead of holding up ingest.
+- Fixed: the hourly cleanup of unused stack traces read every error event. It
+  now checks the index once per stored trace.
+- Fixed: an event that lost a deadlock while being written on its own was
+  recorded as a permanent failure. It is now retried.
+
 * Sat Dec 26 2026 Soheyb Merah <merah.soheyb@gmail.com> - 1.11.0-1
 - Funnels reworked. A step can match any of several events, with its own filter
   and name. Steps match in order, strictly in order or in any order, within a

@@ -125,7 +125,7 @@ pub fn classify(err: &anyhow::Error) -> Classified {
 fn classify_diesel(err: &diesel::result::Error) -> Classified {
     use diesel::result::{DatabaseErrorKind as K, Error as E};
     match err {
-        E::DatabaseError(K::SerializationFailure, _) => Classified::transient(kind::DB_CONTENTION),
+        e if sauron_db::batch::is_deadlock(e) => Classified::transient(kind::DB_CONTENTION),
         E::DatabaseError(K::ClosedConnection, _) | E::DatabaseError(K::UnableToSendCommand, _) => {
             Classified::transient(kind::DB_UNAVAILABLE)
         }
@@ -260,11 +260,14 @@ mod tests {
             }
         }
 
+        // `Unknown`, because that is what diesel-async reports for 40P01: it
+        // maps only 40001 to `SerializationFailure`.
         let deadlock = anyhow::Error::from(Error::DatabaseError(
-            DatabaseErrorKind::SerializationFailure,
+            DatabaseErrorKind::Unknown,
             Box::new(Info("deadlock detected".into())),
         ));
         assert!(classify(&deadlock).is_transient());
+        assert_eq!(classify(&deadlock).error_kind, kind::DB_CONTENTION);
 
         let fk = anyhow::Error::from(Error::DatabaseError(
             DatabaseErrorKind::ForeignKeyViolation,
@@ -272,6 +275,38 @@ mod tests {
         ));
         assert!(!classify(&fk).is_transient());
         assert_eq!(classify(&fk).error_kind, kind::DB_FK_VIOLATION);
+    }
+
+    /// The same, with an error Postgres really raised. A hand-built one can
+    /// carry a kind the driver never produces, which is how deadlocks went
+    /// unretried on the per-item path while a test said otherwise.
+    #[tokio::test]
+    async fn a_real_postgres_deadlock_is_transient() {
+        use diesel_async::{AsyncConnection, AsyncPgConnection, SimpleAsyncConnection};
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            eprintln!("TEST_DATABASE_URL unset — skipping");
+            return;
+        };
+        let mut a = AsyncPgConnection::establish(&url).await.expect("connect");
+        let mut b = AsyncPgConnection::establish(&url).await.expect("connect");
+        // Keys no other run shares, so concurrent suites cannot interfere.
+        let [x, y] = [(); 2].map(|_| uuid::Uuid::new_v4().as_u128() as i64);
+        let lock = |k: i64| format!("SELECT pg_advisory_xact_lock({k})");
+        a.batch_execute(&format!("BEGIN; {}", lock(x)))
+            .await
+            .unwrap();
+        b.batch_execute(&format!("BEGIN; {}", lock(y)))
+            .await
+            .unwrap();
+
+        // Each now wants the other's lock. Postgres aborts one of them.
+        let (want_y, want_x) = (lock(y), lock(x));
+        let (ra, rb) = tokio::join!(a.batch_execute(&want_y), b.batch_execute(&want_x));
+        let err = ra.err().or(rb.err()).expect("one side must lose");
+
+        let c = classify(&anyhow::Error::from(err).context("processing job"));
+        assert!(c.is_transient(), "{c:?}");
+        assert_eq!(c.error_kind, kind::DB_CONTENTION);
     }
 
     /// `process_job` wraps its errors in context, so the deciding error is

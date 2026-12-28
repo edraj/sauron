@@ -246,7 +246,7 @@ async fn child_partitions(conn: &mut AsyncPgConnection, table: &str) -> QueryRes
 ///    partition**, one statement each, rather than once against the parent:
 ///    a single parent-level `UPDATE` takes a lock on every partition of the
 ///    table and holds all of them for the whole run (hours at 158M rows),
-///    which blocks `sauron-tier`'s `DETACH PARTITION` for exactly that long
+///    which blocks `sauron-tier`'s partition drop for exactly that long
 ///    and makes the command all-or-nothing. Per partition the locks are
 ///    per partition, the work is incremental, and an interrupted run has
 ///    already committed every partition it finished — re-running skips them

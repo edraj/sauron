@@ -47,7 +47,7 @@ use std::sync::OnceLock;
 
 use diesel::prelude::*;
 use diesel::sql_types::BigInt;
-use diesel_async::{AsyncPgConnection, RunQueryDsl};
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
 use sha2::{Digest, Sha256};
 
 use crate::models::NewErrorEvent;
@@ -227,19 +227,38 @@ pub const STACK_BLOB_SWEEP_GRACE_HOURS: i64 = 24;
 /// partition DROP is the event that orphans blobs — the rows referencing a
 /// trace age out wholesale when their partition is dropped, and nothing
 /// decrements anything (there is nothing to decrement; see the module doc).
-/// The `NOT EXISTS` probe is served by the partial index on every partition,
-/// and the FK downgrades any bug here to a constraint error.
+/// The FK downgrades any bug here to a constraint error.
+///
+/// The probe must go blob by blob through the partial index on every partition;
+/// two things in the statement are there to guarantee it:
+///
+/// * Hash and merge joins are off for this transaction. The planner overprices
+///   the per-blob probe — always when the partitioned parent has no statistics
+///   (autovacuum never ANALYZEs one), and with them too when a few traces
+///   dominate — and picks a hash join that reads every event: 510k rows to
+///   check ~1,200 blobs. `plan_cache_mode` does not help: `sql_query` is never
+///   cached, so every run is already planned with the real value.
+/// * The dead blobs are found in a MATERIALIZED CTE. Written directly in the
+///   DELETE, the anti-join also has to carry each event's `ctid`, which rules
+///   out an index-only scan and fetches a table page per blob.
 pub async fn sweep_orphan_stack_blobs(
     conn: &mut AsyncPgConnection,
     grace_hours: i64,
 ) -> QueryResult<usize> {
-    diesel::sql_query(
-        "DELETE FROM error_stack_blobs b \
-         WHERE b.created_at < now() - make_interval(hours => $1::int) \
-           AND NOT EXISTS (SELECT 1 FROM error_events e \
-                            WHERE e.stacktrace_sha256 = b.sha256)",
-    )
-    .bind::<BigInt, _>(grace_hours)
-    .execute(conn)
+    conn.transaction::<_, diesel::result::Error, _>(async |conn| {
+        conn.batch_execute("SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off")
+            .await?;
+        diesel::sql_query(
+            "WITH dead AS MATERIALIZED ( \
+               SELECT b.sha256 FROM error_stack_blobs b \
+                WHERE b.created_at < now() - make_interval(hours => $1::int) \
+                  AND NOT EXISTS (SELECT 1 FROM error_events e \
+                                   WHERE e.stacktrace_sha256 = b.sha256)) \
+             DELETE FROM error_stack_blobs b USING dead WHERE b.sha256 = dead.sha256",
+        )
+        .bind::<BigInt, _>(grace_hours)
+        .execute(conn)
+        .await
+    })
     .await
 }

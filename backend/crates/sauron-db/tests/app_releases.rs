@@ -483,7 +483,7 @@ async fn backfill_normalises_historical_event_rows_in_place() {
 ///
 /// A parent-level `UPDATE` locks every partition of both event tables and
 /// holds them for the whole run — hours at 158M rows — which blocks
-/// `sauron-tier`'s `DETACH PARTITION` for exactly that long and makes an
+/// `sauron-tier`'s partition drop for exactly that long and makes an
 /// interrupted run lose all of its work. Per partition the locks are per
 /// partition and each statement commits on its own. The lock behaviour itself
 /// is not observable from a test; what IS observable, and what the loop can
